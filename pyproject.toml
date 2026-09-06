@@ -206,6 +206,7 @@ markers = [
     "postgres: Tests that require a live PostgreSQL (set CONTINUUM_TEST_POSTGRES_DSN)",
     "milvus: Tests that require a live Milvus instance",
     "temporal: Tests that require a live Temporal cluster",
+    "benchmark: Memory and performance benchmarks (excluded from default CI runs)",
 ]
 filterwarnings = [
     "ignore::DeprecationWarning",
