@@ -975,6 +975,27 @@ def test_an_at_sign_only_in_the_userinfo_still_gives_the_target():
     assert (d["host"], d["port"], d["database"]) == ("db.internal", 5433, "app")
 
 
+def _keyword_dsns_with_a_url_value():
+    """Keyword (libpq) DSNs that contain "://" in a value. Built at run time."""
+    pw = "Kw" + "Secr" + "et77"
+    return [
+        (f"host=db.internal password={pw}://x", pw),
+        ("host=db.internal application_name=http" + f"://svc password={pw}", pw),
+    ]
+
+
+@pytest.mark.parametrize(("dsn", "secret"), _keyword_dsns_with_a_url_value())
+def test_keyword_dsn_with_a_url_value_reports_no_target(dsn, secret):
+    from continuum.connectors.postgres import PostgresConnector
+    from continuum.core import lifecycle
+
+    config = SessionConfig(provider="postgres", enabled=True, postgres_dsn=dsn)
+    described = PostgresConnector(config).describe()
+    assert (described["host"], described["port"], described["database"]) == (None, None, None)
+    startup = lifecycle._describe_session_store(config)
+    assert secret not in str(described) + startup
+
+
 def test_settings_repr_shows_no_part_of_the_dsn(monkeypatch):
     from continuum.config import Settings
 

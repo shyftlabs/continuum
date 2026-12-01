@@ -54,6 +54,11 @@ class PostgresConnector(BaseConnector[Any]):
         # one is either in a query value (password=...) or in a password that
         # also holds "?" or "#", and the two cannot be told apart.
         scheme, _, rest = dsn.partition("://")
+        if scheme.lower() not in ("postgres", "postgresql"):
+            # Not a Postgres URL, e.g. a keyword DSN with "://" in a value
+            # (application_name=http://svc): asyncpg rejects it, and urlsplit
+            # would put the whole string, password included, in the path.
+            return empty
         query_at = min((i for i in (rest.find("?"), rest.find("#")) if i >= 0), default=len(rest))
         if "@" in rest[query_at:]:
             return empty
