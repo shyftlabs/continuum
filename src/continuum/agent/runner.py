@@ -409,6 +409,9 @@ class AgentRunner:
                 )
 
         run_state = await self._context_service.create_run_state(agent, context)
+        # Gateway calls are filed under this run id again, also when a caller
+        # reuses the id of a run that already ended.
+        gateway_routing.begin_run(context.run_id)
         input_preview = input if isinstance(input, str) else str(input)[:500]
         run_state.owns_trace = await self._lifecycle.start_trace(
             agent, context, run_state, input_preview
@@ -1867,7 +1870,6 @@ class AgentRunner:
 
                 if last_seen_model and settings.smart_gateway_url:
                     logger.info("🎯 Gateway selected model: %s", last_seen_model)
-                    gateway_routing.note_streamed_model(ctx.run_id, last_seen_model)
 
                 content = "".join(content_parts)
 
@@ -1923,7 +1925,6 @@ class AgentRunner:
                                 tool_calls = chunk.tool_calls
                         if last_seen_model and settings.smart_gateway_url:
                             logger.info("🎯 Gateway selected model: %s", last_seen_model)
-                            gateway_routing.note_streamed_model(ctx.run_id, last_seen_model)
                         content = "".join(content_parts)
                 else:
                     pass  # CONTENT_DELTA already yielded live in the streaming loop above

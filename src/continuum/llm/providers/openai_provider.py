@@ -730,6 +730,14 @@ class OpenAIProvider(BaseProvider):
                         raise
                     mid_stream_error = e
                     continue
+                finally:
+                    # Also when the stream ends early or fails mid-body: the chunks
+                    # read so far may already name the model. The hook does not read
+                    # a streamed body. Each attempt is its own HTTP response and entry.
+                    if self._records_gateway_routing:
+                        gateway_routing.note_streamed_model(
+                            getattr(response, "response", None), stream_model
+                        )
                 break
             if mid_stream_error is not None:
                 self._remember_mid_stream_rejection(kwargs, mid_stream_error)
@@ -805,6 +813,14 @@ class OpenAIProvider(BaseProvider):
                         raise
                     mid_stream_error = e
                     continue
+                finally:
+                    # Also when the stream ends early or fails mid-body: the chunks
+                    # read so far may already name the model. The hook does not read
+                    # a streamed body. Each attempt is its own HTTP response and entry.
+                    if self._records_gateway_routing:
+                        gateway_routing.note_streamed_model(
+                            getattr(response, "response", None), stream_model
+                        )
                 break
             if mid_stream_error is not None:
                 self._remember_mid_stream_rejection(kwargs, mid_stream_error)
