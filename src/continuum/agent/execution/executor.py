@@ -231,8 +231,9 @@ def _enrich_config_for_gateway(config: LLMConfig, context: RunContext) -> LLMCon
     for example a tenant, fund or feature -- as strings. The agent's own
     ``extra_body["metadata"]`` is kept and counts as labels; the caller's
     labels get the free slots first and win over an agent label of the same
-    name, and the ids win over both. The rest of the agent's ``extra_body`` is
-    kept as is.
+    name, and the ids and the run's tags win over both (a label named ``tags``
+    is not sent for a run with tags, even when every tag was dropped). The rest
+    of the agent's ``extra_body`` is kept as is.
 
     Labels are capped at 16 keys in all (ids and tags included), 64-character
     keys and 512-character values; nested values are sent as JSON. Tags are
@@ -265,6 +266,9 @@ def _enrich_config_for_gateway(config: LLMConfig, context: RunContext) -> LLMCon
         reserved["tags"] = tags
     reserved["session_id"] = context.session_id or context.run_id
     reserved["trace_id"] = context.trace_id
+    # A run with tags owns the "tags" key even when every tag was dropped, so a
+    # label of that name is never sent as the run's tags.
+    blocked = set(reserved) | ({"tags"} if context.tags else set())
 
     metadata: dict[str, Any] = {}
     source_key: dict[str, str] = {}
@@ -278,7 +282,7 @@ def _enrich_config_for_gateway(config: LLMConfig, context: RunContext) -> LLMCon
         for k, v in items:
             name = str(k)
             key = name[:_GATEWAY_MAX_KEY_LEN]
-            if v is None or not key or key in reserved:
+            if v is None or not key or key in blocked:
                 continue
             if key in metadata:
                 if source_key[key] != name:
@@ -296,7 +300,8 @@ def _enrich_config_for_gateway(config: LLMConfig, context: RunContext) -> LLMCon
         _warn_once_per_run(
             context,
             "clash",
-            "Gateway labels %s: different keys cut to the same 64 characters; the last one is sent",
+            "Gateway labels %s: different keys cut to the same 64 characters; the caller's "
+            "label is sent, else the agent's last one",
             sorted(clashes),
         )
     if dropped:

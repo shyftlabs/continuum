@@ -316,7 +316,8 @@ def test_caller_labels_take_the_slots_before_the_agents_metadata(gateway):
     with patch.object(executor, "logger") as log:
         meta = _enrich_config_for_gateway(cfg, ctx).extra_body["metadata"]
     assert meta[prefix] == "caller"
-    assert any("same 64 characters" in c.args[0] for c in log.warning.call_args_list)
+    [clash] = [c.args[0] for c in log.warning.call_args_list if "same 64" in c.args[0]]
+    assert "the caller's label is sent" in clash and "the last one is sent" not in clash
 
 
 def test_tags_are_cut_at_a_tag_boundary_and_the_drop_is_logged(gateway):
@@ -338,3 +339,24 @@ def test_tag_containing_a_comma_is_skipped_and_logged(gateway):
         meta = _enrich_config_for_gateway(LLMConfig(model="auto"), ctx).extra_body["metadata"]
     assert meta["tags"] == "ask,fund"
     assert any("containing a comma" in c.args[0] for c in log.warning.call_args_list)
+
+
+@pytest.mark.parametrize("source", ["caller", "agent"])
+def test_a_label_named_tags_is_not_sent_when_every_tag_was_dropped(gateway, source):
+    labels = {"tags": "spoofed", "org_id": "org-7"}
+    cfg = LLMConfig(model="auto", extra_body={"metadata": labels} if source == "agent" else None)
+    ctx = RunContext(
+        run_id="r",
+        tags=["a,b"],
+        metadata={"gateway_metadata": labels} if source == "caller" else {},
+    )
+    meta = _enrich_config_for_gateway(cfg, ctx).extra_body["metadata"]
+    assert "tags" not in meta
+    assert meta["org_id"] == "org-7"
+
+    # A run with no tags at all is unchanged: the label is sent as before.
+    ctx = RunContext(
+        run_id="r2", metadata={"gateway_metadata": labels} if source == "caller" else {}
+    )
+    meta = _enrich_config_for_gateway(cfg, ctx).extra_body["metadata"]
+    assert meta["tags"] == "spoofed"

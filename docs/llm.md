@@ -80,10 +80,12 @@ A handoff target's calls carry the same labels and tags. Nested values are sent
 as JSON, or as text when JSON cannot encode them (keys that are not strings, a
 value that contains itself). At most 16 keys are sent in all (the ids, tags and
 the agent's own metadata count), with keys cut to 64 characters and values to
-512; extra labels are dropped, and keys that are the same in their first 64
-characters keep the last value. Tags are sent comma-joined, whole tags only:
+512; extra labels are dropped. When keys are the same in their first 64
+characters, the caller's label is sent; between two of the agent's own keys,
+the last one. Tags are sent comma-joined, whole tags only:
 tags that would take the value past 512 characters are dropped, and a tag that
-contains a comma is skipped. Each of these, and a `gateway_metadata` that is
+contains a comma is skipped. A label named `tags` is never sent for a run that
+has tags, even when every tag was dropped. Each of these, and a `gateway_metadata` that is
 not a mapping (ignored), is logged as a warning once per run. Labels and
 tags leave the process, so keep personal data (names, emails, free text) out of
 them; use opaque ids.
