@@ -521,29 +521,33 @@ class OpenAIProvider(BaseProvider):
             finish_reason: str | None = None
             emitted_content = False
             stream_model: str | None = None  # a tool-call-only turn has no content chunk
-            for chunk in response:
-                stream_model = chunk.model or stream_model
-                choice = chunk.choices[0] if chunk.choices else None
-                delta = choice.delta if choice else None
-                if choice and choice.finish_reason:
-                    finish_reason = choice.finish_reason
-                if delta and delta.tool_calls:
-                    for raw_tc in delta.tool_calls:
-                        self._accumulate_tool_call(tc_acc, raw_tc)
-                if delta and delta.content:
-                    emitted_content = True
-                    yield StreamChunk(
-                        id=chunk.id,
-                        model=chunk.model,
-                        content=delta.content,
-                        role=delta.role,
-                        is_finished=False,
+            try:
+                for chunk in response:
+                    stream_model = chunk.model or stream_model
+                    choice = chunk.choices[0] if chunk.choices else None
+                    delta = choice.delta if choice else None
+                    if choice and choice.finish_reason:
+                        finish_reason = choice.finish_reason
+                    if delta and delta.tool_calls:
+                        for raw_tc in delta.tool_calls:
+                            self._accumulate_tool_call(tc_acc, raw_tc)
+                    if delta and delta.content:
+                        emitted_content = True
+                        yield StreamChunk(
+                            id=chunk.id,
+                            model=chunk.model,
+                            content=delta.content,
+                            role=delta.role,
+                            is_finished=False,
+                        )
+            finally:
+                # Also when the stream ends early or fails mid-body: the chunks read
+                # so far may already name the model. The hook does not read a
+                # streamed body.
+                if self._records_gateway_routing:
+                    gateway_routing.note_streamed_model(
+                        getattr(response, "response", None), stream_model
                     )
-            if self._records_gateway_routing:
-                # The hook does not read a streamed body; the chunks name the model.
-                gateway_routing.note_streamed_model(
-                    getattr(response, "response", None), stream_model
-                )
             if tc_acc:
                 yield StreamChunk(
                     model=stream_model,
@@ -578,29 +582,33 @@ class OpenAIProvider(BaseProvider):
             finish_reason: str | None = None
             emitted_content = False
             stream_model: str | None = None  # a tool-call-only turn has no content chunk
-            async for chunk in response:
-                stream_model = chunk.model or stream_model
-                choice = chunk.choices[0] if chunk.choices else None
-                delta = choice.delta if choice else None
-                if choice and choice.finish_reason:
-                    finish_reason = choice.finish_reason
-                if delta and delta.tool_calls:
-                    for raw_tc in delta.tool_calls:
-                        self._accumulate_tool_call(tc_acc, raw_tc)
-                if delta and delta.content:
-                    emitted_content = True
-                    yield StreamChunk(
-                        id=chunk.id,
-                        model=chunk.model,
-                        content=delta.content,
-                        role=delta.role,
-                        is_finished=False,
+            try:
+                async for chunk in response:
+                    stream_model = chunk.model or stream_model
+                    choice = chunk.choices[0] if chunk.choices else None
+                    delta = choice.delta if choice else None
+                    if choice and choice.finish_reason:
+                        finish_reason = choice.finish_reason
+                    if delta and delta.tool_calls:
+                        for raw_tc in delta.tool_calls:
+                            self._accumulate_tool_call(tc_acc, raw_tc)
+                    if delta and delta.content:
+                        emitted_content = True
+                        yield StreamChunk(
+                            id=chunk.id,
+                            model=chunk.model,
+                            content=delta.content,
+                            role=delta.role,
+                            is_finished=False,
+                        )
+            finally:
+                # Also when the stream ends early or fails mid-body: the chunks read
+                # so far may already name the model. The hook does not read a
+                # streamed body.
+                if self._records_gateway_routing:
+                    gateway_routing.note_streamed_model(
+                        getattr(response, "response", None), stream_model
                     )
-            if self._records_gateway_routing:
-                # The hook does not read a streamed body; the chunks name the model.
-                gateway_routing.note_streamed_model(
-                    getattr(response, "response", None), stream_model
-                )
             if tc_acc:
                 yield StreamChunk(
                     model=stream_model,

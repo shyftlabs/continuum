@@ -97,7 +97,9 @@ Each entry has whichever of these the gateway sent: `router_mode`,
 (to find the call in gateway logs) and `status`. `served_model` is the model
 named in the reply: read from a non-streamed body, or, for a streamed reply,
 from that stream's chunks (tool-call turns and the model-tier router included),
-so streams that overlap under one run each name their own model.
+so streams that overlap under one run each name their own model. A stream
+that is closed early or fails mid-body still gets the model its chunks named
+up to that point.
 Timing values that are not finite numbers are dropped.
 Nothing is recorded for direct provider calls.
 

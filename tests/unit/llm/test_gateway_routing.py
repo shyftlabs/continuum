@@ -18,7 +18,8 @@ Covers:
 - a workflow collects its steps' entries and its own, on its response and its
   streamed RUN_END; the steps' finalizers leave them in place
 - non-finite timing values are dropped; a streamed run's model comes from its
-  chunks, tool-call turns and the model-tier router stream included
+  chunks, tool-call turns and the model-tier router stream included, and also
+  when the stream is closed early or fails mid-body (sync and async)
 - a custom workflow may return anything; only an AgentResponse gets entries,
   on a copy; a cancelled workflow leaves none behind
 - runner.fork of a workflow, and a workflow running Parallel.execute on a new
@@ -516,6 +517,95 @@ async def test_overlapping_streams_under_one_run_each_name_their_own_model():
 
     entries = gateway_routing.pop_run("run-o")
     assert [e.get("served_model") for e in entries] == ["served-first", "served-second"]
+
+
+def _sse_chunk(model: str) -> bytes:
+    return _model_stream(model).split("data: [DONE]")[0].split("\n\n")[0].encode() + b"\n\n"
+
+
+async def test_stream_closed_early_still_names_its_model():
+    from continuum.llm.config import LLMConfig
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={**HEADERS, "content-type": "text/event-stream"},
+            text=_model_stream("served-early"),
+        )
+
+    provider = _gateway_provider(handler)
+    set_trace_context(run_id="run-e")
+    stream = provider.astream([{"role": "user", "content": "q"}], LLMConfig(model="auto/mid"))
+    await stream.__anext__()
+    await stream.aclose()
+
+    (entry,) = gateway_routing.pop_run("run-e")
+    assert entry["served_model"] == "served-early"
+
+
+async def test_stream_failing_mid_body_still_names_its_model():
+    from continuum.llm.config import LLMConfig
+
+    async def body():
+        yield _sse_chunk("served-broken")
+        raise httpx.ReadError("connection reset")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, headers={**HEADERS, "content-type": "text/event-stream"}, content=body()
+        )
+
+    provider = _gateway_provider(handler)
+    set_trace_context(run_id="run-f")
+    seen = []
+    with pytest.raises(Exception):  # noqa: B017 - the provider maps the transport error
+        async for chunk in provider.astream(
+            [{"role": "user", "content": "q"}], LLMConfig(model="auto/mid")
+        ):
+            seen.append(chunk.content)
+
+    assert seen == ["x"]
+    (entry,) = gateway_routing.pop_run("run-f")
+    assert entry["served_model"] == "served-broken"
+
+
+def test_sync_stream_closed_early_or_failing_still_names_its_model():
+    from openai import OpenAI
+
+    from continuum.llm.config import LLMConfig
+    from continuum.llm.providers.gateway_provider import GatewayProvider
+
+    def body():
+        yield _sse_chunk("served-sync")
+        raise httpx.ReadError("connection reset")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        content = request.content
+        sse = {**HEADERS, "content-type": "text/event-stream"}
+        if b"fail" in content:
+            return httpx.Response(200, headers=sse, content=body())
+        return httpx.Response(200, headers=sse, text=_model_stream("served-sync"))
+
+    provider = GatewayProvider("http://gateway.test", "test", None)
+    provider._client = OpenAI(
+        api_key="test",
+        base_url="http://gateway.test/v1",
+        http_client=gateway_routing.with_sync_hook(
+            httpx.Client(transport=httpx.MockTransport(handler))
+        ),
+        max_retries=0,
+    )
+    set_trace_context(run_id="run-sync")
+
+    early = provider.stream([{"role": "user", "content": "early"}], LLMConfig(model="auto/mid"))
+    next(early)
+    early.close()
+    with pytest.raises(Exception):  # noqa: B017 - the provider maps the transport error
+        for _ in provider.stream([{"role": "user", "content": "fail"}], LLMConfig(model="m")):
+            pass
+
+    entries = gateway_routing.pop_run("run-sync")
+    assert [e.get("served_model") for e in entries] == ["served-sync", "served-sync"]
 
 
 async def test_retries_give_one_entry_per_attempt():

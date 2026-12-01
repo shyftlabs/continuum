@@ -168,7 +168,7 @@ def note_streamed_model(response: httpx.Response | None, model: str | None) -> N
 
     A streamed body is not read by the hook, so its entry has no model. The
     stream's own chunks name it; the provider passes the stream's HTTP response
-    and the model once the stream ends. Only the entry filed for that response
+    and the model when the stream ends, including early or on an error. Only the entry filed for that response
     is filled, so two streams overlapping under one run id each get their own
     model. Never raises.
     """
