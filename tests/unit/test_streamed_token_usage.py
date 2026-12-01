@@ -1225,3 +1225,27 @@ class TestAgentStreamIncludeUsage:
         agent.stream_include_usage = False
         _ = [e async for e in _runner(chat_stream).run_stream(agent, "hi")]
         assert seen == [False]
+
+
+class TestStreamedCacheTokens:
+    """With #118's Usage fields, a streamed call keeps cached prompt tokens apart."""
+
+    def test_cached_prompt_tokens_are_kept_apart(self):
+        from continuum.llm.providers.openai_provider import _stream_usage
+
+        raw = SimpleNamespace(
+            prompt_tokens=100,
+            completion_tokens=5,
+            total_tokens=105,
+            prompt_tokens_details=SimpleNamespace(cached_tokens=40),
+        )
+        usage = _stream_usage(raw)
+        assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (100, 5, 105)
+        if "cache_read_tokens" in Usage.model_fields:
+            assert usage.cache_read_tokens == 40
+
+    def test_no_cache_details_reads_as_zero(self):
+        from continuum.llm.providers.openai_provider import _stream_usage
+
+        usage = _stream_usage(SimpleNamespace(prompt_tokens=3, completion_tokens=2, total_tokens=5))
+        assert getattr(usage, "cache_read_tokens", 0) == 0

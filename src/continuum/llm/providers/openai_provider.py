@@ -94,7 +94,13 @@ def _stream_usage(raw: Any) -> Usage:
     prompt = getattr(raw, "prompt_tokens", None) or 0
     completion = getattr(raw, "completion_tokens", None) or 0
     total = getattr(raw, "total_tokens", None) or (prompt + completion)
-    return Usage(prompt_tokens=prompt, completion_tokens=completion, total_tokens=total)
+    fields: dict[str, int] = {}
+    # Cached prompt tokens (already inside prompt_tokens) are kept apart where
+    # Usage has the field (#118), so a streamed call is priced like a plain one.
+    cached = getattr(getattr(raw, "prompt_tokens_details", None), "cached_tokens", None)
+    if "cache_read_tokens" in Usage.model_fields and isinstance(cached, int) and cached > 0:
+        fields["cache_read_tokens"] = cached
+    return Usage(prompt_tokens=prompt, completion_tokens=completion, total_tokens=total, **fields)
 
 
 def _response_text(e: Exception) -> str:
