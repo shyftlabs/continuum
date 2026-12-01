@@ -1067,3 +1067,52 @@ async def test_async_provider_without_asyncpg_names_the_missing_package(monkeypa
     )
     with pytest.raises(SessionConnectionError, match="asyncpg, which is not installed"):
         await client.get_or_create_session(user_id="u1", conversation_id="c1")
+
+
+# --- Container shutdown with fail mode and no asyncpg --------------------------
+
+
+def _failing_postgres_container(monkeypatch):
+    from continuum.core.container import Container, ContainerConfig
+
+    _without_asyncpg(monkeypatch)
+    container = Container(
+        ContainerConfig(
+            enable_session=True,
+            enable_memory=False,
+            enable_langfuse=False,
+            session_config={
+                "provider": "postgres",
+                "enabled": True,
+                "postgres_dsn": "postgresql://db.internal/app",
+                "fallback_mode": "fail",
+            },
+        )
+    )
+    assert container.session_client is not None  # the client exists, no provider yet
+
+    class _LLM:
+        cleaned = 0
+
+        async def cleanup(self):
+            self.cleaned += 1
+
+    llm = _LLM()
+    container._llm_client = llm
+    container._llm_initialized = True
+    return container, llm
+
+
+async def test_shutdown_finishes_with_fail_mode_and_no_asyncpg(monkeypatch):
+    container, llm = _failing_postgres_container(monkeypatch)
+    await container.shutdown()
+    assert llm.cleaned == 1
+    assert container._session_client is None and container._llm_client is None
+
+
+async def test_container_context_exit_finishes_with_fail_mode_and_no_asyncpg(monkeypatch):
+    container, llm = _failing_postgres_container(monkeypatch)
+    async with container:
+        pass
+    assert llm.cleaned == 1
+    assert container._session_client is None

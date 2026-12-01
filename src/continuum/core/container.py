@@ -573,7 +573,13 @@ class Container:
                 logger.warning("Error closing memory client: %s", e)
 
         # Close session provider (Redis connections) only if not a shared service
-        provider = self.session_provider
+        try:
+            provider = self.session_provider
+        except Exception as e:
+            # A store that cannot be built (SESSION_FALLBACK_MODE=fail and its
+            # package missing) has nothing open; finish the rest of the shutdown.
+            logger.warning("Session provider unavailable at shutdown, nothing to close: %s", e)
+            provider = None
         if self._session_initialized and provider is not None:
             if shared_services:
                 logger.debug("Redis is a shared service, skipping connection close")
