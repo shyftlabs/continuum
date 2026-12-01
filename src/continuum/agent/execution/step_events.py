@@ -23,7 +23,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
-from continuum.agent.types import AgentEvent, EventType
+from continuum.agent.types import AgentEvent, EventType, ResponseStatus
 
 
 @dataclass
@@ -36,6 +36,13 @@ class StepSink:
     trace_id: str | None = None
     queue: asyncio.Queue[AgentEvent] = field(default_factory=asyncio.Queue)
     _last_step_id: int = field(default=0, init=False, repr=False)
+    # Steps and tool calls that have started and not ended, so the stream can
+    # end them when the workflow returns before they finish unwinding.
+    _open_steps: dict[int, str] = field(default_factory=dict, init=False, repr=False)
+    _open_tools: dict[int | None, list[tuple[str, str]]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _closed: bool = field(default=False, init=False, repr=False)
 
     def next_step_id(self) -> int:
         """A new id for a step of this run: 1, 2, 3, ... in start order."""
@@ -43,10 +50,69 @@ class StepSink:
         return self._last_step_id
 
     def emit(self, type: EventType, agent_name: str, data: dict[str, Any] | None = None) -> None:
+        if self._closed:
+            # The stream has already ended every open step; nobody reads now.
+            return
         payload = {"workflow": self.workflow_name, **(data or {})}
         step_id = _STEP_ID.get()
         if step_id is not None:
             payload.setdefault("step_id", step_id)
+        step_id = payload.get("step_id")
+        if type == EventType.TOOL_CALL_START:
+            self._open_tools.setdefault(step_id, []).append(
+                (agent_name, payload.get("tool_name", ""))
+            )
+        elif type == EventType.TOOL_CALL_END:
+            calls = self._open_tools.get(step_id, [])
+            key = (agent_name, payload.get("tool_name", ""))
+            if key in calls:
+                calls.remove(key)
+        elif type == EventType.AGENT_START and payload.get("step") and step_id is not None:
+            self._open_steps[step_id] = agent_name
+        elif type == EventType.AGENT_END and step_id in self._open_steps:
+            # A step's tool calls end before the step does.
+            self._end_open_tools(step_id)
+            del self._open_steps[step_id]
+        self._put(type, agent_name, payload)
+
+    def close_open_steps(self) -> None:
+        """End every step and tool call that started and has not ended.
+
+        Called by the stream once the workflow has returned. A step cancelled
+        by a timeout (``ParallelAgent``, ``ScatterAgent``) may still be
+        unwinding then, and its own ``AGENT_END`` would come after the stream
+        stopped reading. Each gets ``AGENT_END`` with status ``"cancelled"``
+        (tool calls: ``TOOL_CALL_END`` with ``success`` False and
+        ``cancelled`` True). Later events from those steps are dropped.
+        """
+        for step_id, agent_name in list(self._open_steps.items()):
+            self._end_open_tools(step_id)
+            self._put(
+                EventType.AGENT_END,
+                agent_name,
+                {
+                    "workflow": self.workflow_name,
+                    "step": True,
+                    "status": ResponseStatus.CANCELLED.value,
+                    "step_id": step_id,
+                },
+            )
+        self._open_steps.clear()
+        for step_id in list(self._open_tools):
+            self._end_open_tools(step_id)
+        self._closed = True
+
+    def _end_open_tools(self, step_id: int | None) -> None:
+        for agent_name, tool_name in self._open_tools.pop(step_id, []):
+            payload: dict[str, Any] = {
+                "workflow": self.workflow_name,
+                **cancelled_tool_end(tool_name),
+            }
+            if step_id is not None:
+                payload["step_id"] = step_id
+            self._put(EventType.TOOL_CALL_END, agent_name, payload)
+
+    def _put(self, type: EventType, agent_name: str, payload: dict[str, Any]) -> None:
         self.queue.put_nowait(
             AgentEvent(
                 type=type,
@@ -56,6 +122,17 @@ class StepSink:
                 trace_id=self.trace_id,
             )
         )
+
+
+def cancelled_tool_end(tool_name: str) -> dict[str, Any]:
+    """``TOOL_CALL_END`` data for a tool call whose step was cancelled."""
+    return {
+        "step": True,
+        "tool_name": tool_name,
+        "success": False,
+        "error": "cancelled",
+        "cancelled": True,
+    }
 
 
 _STEP_SINK: ContextVar[StepSink | None] = ContextVar("continuum_step_sink", default=None)

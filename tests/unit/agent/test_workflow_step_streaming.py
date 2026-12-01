@@ -13,6 +13,9 @@ Covers:
 - a workflow that raises still ends with RUN_ERROR / RUN_END on its run_id
 - two concurrent steps of one agent get distinct step_ids, carried on their
   tool events
+- a step cancelled by a Parallel/Scatter timeout ends with status cancelled,
+  even when it unwinds after the workflow has returned; a tool call cancelled
+  mid-call ends with success False, cancelled True
 """
 
 from __future__ import annotations
@@ -315,36 +318,157 @@ async def test_concurrent_steps_of_one_agent_have_distinct_step_ids():
         assert evs[3].data["content"] == tool.removeprefix("tool_")
 
 
-async def test_step_cancelled_by_parallel_timeout_still_ends():
-    from continuum.agent.config import ParallelConfig
-    from continuum.agent.types import MergeStrategy
-    from continuum.agent.workflow.parallel import ParallelAgent
-
-    runner = _make_runner()
+def _slow_unwinding_steps(runner, passes: int, slow: set[str], in_tool: bool = False):
+    """Plain agents in ``slow`` block until cancelled, then take ``passes``
+    event-loop passes to unwind (like an LLM client cleaning up). With
+    ``in_tool`` they are cancelled in the middle of a tool call."""
     real = runner._run_impl
 
     async def fake(agent, input, **kw):
         if callable(getattr(type(agent), "execute", None)):
             return await real(agent, input, **kw)
-        if agent.name == "slow":
-            await asyncio.sleep(30)
+        if agent.name in slow:
+            if in_tool:
+                emit_step_event(
+                    EventType.TOOL_CALL_START, agent.name, {"step": True, "tool_name": "search"}
+                )
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                for _ in range(passes):
+                    await asyncio.sleep(0)
+                raise
         return AgentResponse(content=agent.name, agent_name=agent.name, turn_count=1)
 
     runner._run_impl = fake
-    wf = ParallelAgent(
+
+
+def _parallel(names, fail_strategy=None):
+    from continuum.agent.config import ParallelConfig
+    from continuum.agent.types import FailStrategy, MergeStrategy
+    from continuum.agent.workflow.parallel import ParallelAgent
+
+    return ParallelAgent(
         name="fan",
-        agents=[BaseAgent(name="fast"), BaseAgent(name="slow")],
-        parallel_config=ParallelConfig(merge_strategy=MergeStrategy.CONCATENATE, timeout=0.2),
+        agents=[BaseAgent(name=n) for n in names],
+        parallel_config=ParallelConfig(
+            merge_strategy=MergeStrategy.CONCATENATE,
+            fail_strategy=fail_strategy or FailStrategy.CONTINUE_ON_ERROR,
+            timeout=0.2,
+        ),
     )
 
-    events = [e async for e in runner.run_stream(wf, "q", stream_steps=True)]
 
-    steps = [e for e in events if e.data.get("step")]
-    slow = [e for e in steps if e.agent_name == "slow"]
-    assert [e.type for e in slow] == [EventType.AGENT_START, EventType.AGENT_END]
-    assert slow[1].data["status"] == ResponseStatus.CANCELLED.value
-    assert slow[1].data["step_id"] == slow[0].data["step_id"]
+def _scatter(names):
+    from continuum.agent.types import MergeStrategy
+    from continuum.agent.workflow.scatter import ScatterAgent, ScatterConfig
+
+    return ScatterAgent(
+        name="fan",
+        agents=[BaseAgent(name=n) for n in names],
+        input_slices=[f"part {n}" for n in names],
+        scatter_config=ScatterConfig(merge_strategy=MergeStrategy.CONCATENATE, timeout=0.2),
+    )
+
+
+async def _collect(runner, wf):
+    events = []
+    try:
+        async for e in runner.run_stream(wf, "q", stream_steps=True):
+            events.append(e)
+    except Exception:
+        pass  # REQUIRE_ALL raises after RUN_ERROR / RUN_END
+    return events
+
+
+def _assert_cancelled_steps_end(events, cancelled: set[str]):
+    agent_types = (EventType.AGENT_START, EventType.AGENT_END)
+    steps = [e for e in events if e.data.get("step") and e.type in agent_types]
+    for name in cancelled:
+        evs = [e for e in steps if e.agent_name == name]
+        assert [e.type for e in evs] == [EventType.AGENT_START, EventType.AGENT_END], name
+        assert evs[1].data["status"] == ResponseStatus.CANCELLED.value
+        assert evs[1].data["step_id"] == evs[0].data["step_id"]
+    # Every step that started has exactly one end.
+    starts = [e.data["step_id"] for e in steps if e.type == EventType.AGENT_START]
+    ends = [e.data["step_id"] for e in steps if e.type == EventType.AGENT_END]
+    assert sorted(starts) == sorted(ends)
     assert events[-1].type == EventType.RUN_END
+
+
+@pytest.mark.parametrize("passes", [0, 1, 2, 3, 10])
+@pytest.mark.parametrize(
+    ("case", "names", "slow"),
+    [
+        ("concatenate", ["fast", "slow"], {"slow"}),
+        ("require-all", ["fast", "slow"], {"slow"}),
+        ("all-time-out", ["slow1", "slow2"], {"slow1", "slow2"}),
+        ("scatter", ["fast", "slow"], {"slow"}),
+    ],
+)
+async def test_step_cancelled_by_timeout_still_ends(case, names, slow, passes):
+    from continuum.agent.types import FailStrategy
+
+    runner = _make_runner()
+    _slow_unwinding_steps(runner, passes, slow)
+    if case == "scatter":
+        wf = _scatter(names)
+    elif case == "require-all":
+        wf = _parallel(names, FailStrategy.REQUIRE_ALL)
+    else:
+        wf = _parallel(names)
+
+    events = await _collect(runner, wf)
+
+    _assert_cancelled_steps_end(events, slow)
+
+
+@pytest.mark.parametrize("passes", [0, 3])
+async def test_tool_cancelled_mid_call_still_ends(passes):
+    runner = _make_runner()
+    _slow_unwinding_steps(runner, passes, {"slow"}, in_tool=True)
+
+    events = await _collect(runner, _parallel(["fast", "slow"]))
+
+    _assert_cancelled_steps_end(events, {"slow"})
+    tools = [e for e in events if e.agent_name == "slow" and "tool_name" in e.data]
+    assert [e.type for e in tools] == [EventType.TOOL_CALL_START, EventType.TOOL_CALL_END]
+    end = tools[1]
+    assert end.data["success"] is False and end.data["cancelled"] is True
+    assert end.data["step_id"] == tools[0].data["step_id"]
+    # The tool ends before its step does.
+    slow_types = [e.type for e in events if e.agent_name == "slow"]
+    assert slow_types.index(EventType.TOOL_CALL_END) < slow_types.index(EventType.AGENT_END)
+
+
+async def test_tool_wrapper_ends_a_cancelled_tool_call():
+    from continuum.agent.services.tool_service import ToolService
+
+    service = ToolService.__new__(ToolService)
+    service._execute_tool_call = AsyncMock(side_effect=asyncio.CancelledError)
+    sink = StepSink(workflow_name="pipeline", run_id="r1")
+
+    with open_step_sink(sink), pytest.raises(asyncio.CancelledError):
+        await service.execute_tool_call(BaseAgent(name="research"), _tool_call(), MagicMock())
+
+    events = [sink.queue.get_nowait() for _ in range(sink.queue.qsize())]
+    assert [e.type for e in events] == [EventType.TOOL_CALL_START, EventType.TOOL_CALL_END]
+    assert events[1].data["success"] is False and events[1].data["cancelled"] is True
+
+
+async def test_closed_sink_drops_late_events():
+    sink = StepSink(workflow_name="pipeline", run_id="r1")
+    with open_step_sink(sink):
+        from continuum.agent.execution.step_events import step_scope
+
+        with step_scope(sink.next_step_id()):
+            emit_step_event(EventType.AGENT_START, "slow", {"step": True})
+        sink.close_open_steps()
+        with step_scope(1):
+            emit_step_event(EventType.AGENT_END, "slow", {"step": True, "status": "cancelled"})
+
+    events = [sink.queue.get_nowait() for _ in range(sink.queue.qsize())]
+    assert [e.type for e in events] == [EventType.AGENT_START, EventType.AGENT_END]
 
 
 async def test_tool_end_success_comes_from_exec_metadata():

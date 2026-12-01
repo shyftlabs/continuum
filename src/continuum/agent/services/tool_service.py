@@ -13,7 +13,11 @@ from typing import TYPE_CHECKING, Any
 
 from continuum.agent.approval import build_approval_settings
 from continuum.agent.exceptions import AgentToolError
-from continuum.agent.execution.step_events import current_step_sink, emit_step_event
+from continuum.agent.execution.step_events import (
+    cancelled_tool_end,
+    current_step_sink,
+    emit_step_event,
+)
 from continuum.agent.interfaces.service_interface import IToolService
 from continuum.agent.types import EventType, ToolExecutionSummary
 from continuum.logging import get_logger, log_content
@@ -189,6 +193,10 @@ class ToolService(IToolService):
         )
         try:
             result, exec_metadata = await self._execute_tool_call(agent, tool_call, context)
+        except asyncio.CancelledError:
+            # The step was cancelled mid-call (a timeout, a closed stream).
+            emit_step_event(EventType.TOOL_CALL_END, agent.name, cancelled_tool_end(tool_name))
+            raise
         except Exception as e:
             emit_step_event(
                 EventType.TOOL_CALL_END,

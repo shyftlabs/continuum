@@ -1326,6 +1326,9 @@ class AgentRunner:
                     continue
                 getter.cancel()
                 break
+            # A step cancelled by a timeout can still be unwinding: its own
+            # AGENT_END would come after we stop reading, so end it here.
+            sink.close_open_steps()
             while not sink.queue.empty():
                 yield sink.queue.get_nowait()
             try:
