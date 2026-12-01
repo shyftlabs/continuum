@@ -69,7 +69,8 @@ Each agent model call carries `body.metadata` for the gateway's cost and
 budget reports: `session_id`, `trace_id`, the run's `tags`, and any labels
 passed under `gateway_metadata` (sent as strings; the ids win over a label of
 the same name). An agent's own `extra_body["metadata"]` is kept and counts as
-labels; a caller label of the same name wins over it:
+labels; the caller's labels get the free keys first, and a caller label of the
+same name wins over the agent's:
 
 ```python
 await runner.run(agent, question, metadata={"gateway_metadata": {"org_id": org.id, "fund_id": fund.id}})
@@ -79,8 +80,12 @@ A handoff target's calls carry the same labels and tags. Nested values are sent
 as JSON, or as text when JSON cannot encode them (keys that are not strings, a
 value that contains itself). At most 16 keys are sent in all (the ids, tags and
 the agent's own metadata count), with keys cut to 64 characters and values to
-512; extra labels are dropped, and keys that are the same in their first 64
-characters keep the last value. Each of these, and a `gateway_metadata` that is
+512; extra labels are dropped. When keys are the same in their first 64
+characters, the caller's label is sent; between two of the agent's own keys,
+the last one. Tags are sent comma-joined, whole tags only:
+tags that would take the value past 512 characters are dropped, and a tag that
+contains a comma is skipped. A label named `tags` is never sent for a run that
+has tags, even when every tag was dropped. Each of these, and a `gateway_metadata` that is
 not a mapping (ignored), is logged as a warning once per run. Labels and
 tags leave the process, so keep personal data (names, emails, free text) out of
 them; use opaque ids.
@@ -89,7 +94,9 @@ Only agent model calls are labelled. Internal model calls carry neither the
 labels nor the session or trace id, so per-tenant cost and budgets miss them:
 context summaries, handoff history summaries, the parallel merge, the tier
 classifier and model-tier fallback, and the planner, router, scatter, debate,
-supervised, loop, reflection and memory calls.
+supervised, loop, reflection and memory calls. A forked run
+(`runner.fork(...)`, including a workflow's `resume_from`) starts from a fresh
+context, so its model calls carry its own run id but no labels or tags.
 
 #### Which model the gateway ran
 
@@ -103,7 +110,18 @@ responses do not repeat them. For `runner.fork` of a workflow, and for a
 built-in workflow's `execute()` called directly on a new context, only the
 steps' calls are listed, not the workflow's own. A custom workflow's result is attached to only when it is an
 `AgentResponse` (on a copy); any other result is returned unchanged. A failed
-or cancelled run records nothing.
+or cancelled run returns no response, so it lists nothing, and its entries are
+removed when it ends. Nothing more is filed under a run that has ended: not a
+call whose HTTP response arrives after the run (a step of a cancelled
+`ParallelAgent` still in flight), and not, with an application trace context
+set, a direct `LLMClient.chat()` after `runner.run()` in the same task, where
+the finished run's id is still the current one. A reply that lands while the
+run is still going (a branch cut off by a `ParallelAgent` timeout inside a
+longer workflow) is listed with that run. A run that starts again with the
+same id records again.
+Give concurrent runs their own ids: if two runs outside a workflow share one
+id at the same time, the first to end stops the other's later calls from
+being listed.
 
 ```python
 resp = await runner.run(agent, "What is NAV?")
@@ -116,8 +134,11 @@ Each entry has whichever of these the gateway sent: `router_mode`,
 `model@provider:status` per attempt, so failovers show), `cache_status`,
 `timing` (the gateway's per-phase milliseconds), `ratelimit`, `request_id`
 (to find the call in gateway logs) and `status`. `served_model` is the model
-named in the reply: read from a non-streamed body, or, for `run_stream`, from
-the stream's chunks (tool-call turns and the model-tier router included).
+named in the reply: read from a non-streamed body, or, for a streamed reply,
+from that stream's chunks (tool-call turns and the model-tier router included),
+so streams that overlap under one run each name their own model. A stream
+that is closed early or fails mid-body still gets the model its chunks named
+up to that point.
 Timing values that are not finite numbers are dropped.
 Nothing is recorded for direct provider calls.
 

@@ -18,7 +18,8 @@ Covers:
 - a workflow collects its steps' entries and its own, on its response and its
   streamed RUN_END; the steps' finalizers leave them in place
 - non-finite timing values are dropped; a streamed run's model comes from its
-  chunks, tool-call turns and the model-tier router stream included
+  chunks, tool-call turns and the model-tier router stream included, and also
+  when the stream is closed early or fails mid-body (sync and async)
 - a custom workflow may return anything; only an AgentResponse gets entries,
   on a copy; a cancelled workflow leaves none behind
 - runner.fork of a workflow, and a workflow running Parallel.execute on a new
@@ -28,6 +29,10 @@ Covers:
 - calls sent through either dispatcher are filed under their own run, started
   lazily or at startup; entries per run are capped
 - a cancelled plain run and an early-closed plain stream leave no entries
+- nothing is filed under a run that ended: not a direct call after runner.run()
+  with an application trace context set, not a cancelled ParallelAgent step's
+  reply that lands later; a run that reuses the id records again; a forked
+  child forgets the finished runs
 """
 
 from __future__ import annotations
@@ -76,6 +81,7 @@ STREAM = (
 @pytest.fixture(autouse=True)
 def _clean():
     gateway_routing._by_run.clear()
+    gateway_routing._finished.clear()
     clear_trace_context()
     yield
     gateway_routing._by_run.clear()
@@ -448,16 +454,211 @@ def test_non_finite_timing_values_are_dropped():
     json.dumps(entry, allow_nan=False)  # strict encoders accept it
 
 
-def test_streamed_model_fills_the_last_entry():
+def test_streamed_model_fills_the_entry_of_its_own_response():
     set_trace_context(run_id="run-s")
-    gateway_routing.record(httpx.Response(503, headers=HEADERS))
-    gateway_routing.record(httpx.Response(200, headers=HEADERS))
+    sse = {**HEADERS, "content-type": "text/event-stream"}
+    failed = httpx.Response(503, headers=HEADERS)
+    first = httpx.Response(200, headers=sse)
+    second = httpx.Response(200, headers=sse)
+    for response in (failed, first, second):
+        gateway_routing.record(response)
 
-    gateway_routing.note_streamed_model("run-s", "gpt-4o-mini")
+    gateway_routing.note_streamed_model(first, "gpt-4o-mini")
 
-    failed, served = gateway_routing.pop_run("run-s")
-    assert "served_model" not in failed
-    assert served["served_model"] == "gpt-4o-mini"
+    entries = gateway_routing.pop_run("run-s")
+    assert [e.get("served_model") for e in entries] == [None, "gpt-4o-mini", None]
+
+
+def _model_stream(model: str) -> str:
+    chunk = json.dumps(
+        {
+            "id": "c1",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": model,
+            "choices": [{"index": 0, "delta": {"content": "x"}, "finish_reason": None}],
+        }
+    )
+    return f"data: {chunk}\n\ndata: {chunk}\n\ndata: [DONE]\n\n"
+
+
+def _gateway_provider(handler):
+    from continuum.llm.providers.gateway_provider import GatewayProvider
+
+    provider = GatewayProvider("http://gateway.test", "test", None)
+    provider._async_client = AsyncOpenAI(
+        api_key="test",
+        base_url="http://gateway.test/v1",
+        http_client=gateway_routing.with_async_hook(
+            httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        ),
+    )
+    return provider
+
+
+async def test_overlapping_streams_under_one_run_each_name_their_own_model():
+    """``first`` starts and ends before ``second`` ends; each entry keeps its model."""
+    from continuum.llm.config import LLMConfig
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        model = "served-" + json.loads(request.content)["messages"][0]["content"]
+        return httpx.Response(
+            200, headers={**HEADERS, "content-type": "text/event-stream"}, text=_model_stream(model)
+        )
+
+    provider = _gateway_provider(handler)
+    set_trace_context(run_id="run-o")
+
+    def ask(text: str):
+        return provider.astream([{"role": "user", "content": text}], LLMConfig(model="auto/mid"))
+
+    first, second = ask("first"), ask("second")
+    await first.__anext__()  # first's HTTP response is filed
+    await second.__anext__()  # then second's
+    async for _ in first:  # first ends while second is still open
+        pass
+    async for _ in second:
+        pass
+
+    entries = gateway_routing.pop_run("run-o")
+    assert [e.get("served_model") for e in entries] == ["served-first", "served-second"]
+
+
+def _sse_chunk(model: str) -> bytes:
+    return _model_stream(model).split("data: [DONE]")[0].split("\n\n")[0].encode() + b"\n\n"
+
+
+async def test_stream_closed_early_still_names_its_model():
+    from continuum.llm.config import LLMConfig
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={**HEADERS, "content-type": "text/event-stream"},
+            text=_model_stream("served-early"),
+        )
+
+    provider = _gateway_provider(handler)
+    set_trace_context(run_id="run-e")
+    stream = provider.astream([{"role": "user", "content": "q"}], LLMConfig(model="auto/mid"))
+    await stream.__anext__()
+    await stream.aclose()
+
+    (entry,) = gateway_routing.pop_run("run-e")
+    assert entry["served_model"] == "served-early"
+
+
+async def test_stream_failing_mid_body_still_names_its_model():
+    from continuum.llm.config import LLMConfig
+
+    async def body():
+        yield _sse_chunk("served-broken")
+        raise httpx.ReadError("connection reset")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, headers={**HEADERS, "content-type": "text/event-stream"}, content=body()
+        )
+
+    provider = _gateway_provider(handler)
+    set_trace_context(run_id="run-f")
+    seen = []
+    with pytest.raises(Exception):  # noqa: B017 - the provider maps the transport error
+        async for chunk in provider.astream(
+            [{"role": "user", "content": "q"}], LLMConfig(model="auto/mid")
+        ):
+            seen.append(chunk.content)
+
+    assert seen == ["x"]
+    (entry,) = gateway_routing.pop_run("run-f")
+    assert entry["served_model"] == "served-broken"
+
+
+def test_sync_stream_closed_early_or_failing_still_names_its_model():
+    from openai import OpenAI
+
+    from continuum.llm.config import LLMConfig
+    from continuum.llm.providers.gateway_provider import GatewayProvider
+
+    def body():
+        yield _sse_chunk("served-sync")
+        raise httpx.ReadError("connection reset")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        content = request.content
+        sse = {**HEADERS, "content-type": "text/event-stream"}
+        if b"fail" in content:
+            return httpx.Response(200, headers=sse, content=body())
+        return httpx.Response(200, headers=sse, text=_model_stream("served-sync"))
+
+    provider = GatewayProvider("http://gateway.test", "test", None)
+    provider._client = OpenAI(
+        api_key="test",
+        base_url="http://gateway.test/v1",
+        http_client=gateway_routing.with_sync_hook(
+            httpx.Client(transport=httpx.MockTransport(handler))
+        ),
+        max_retries=0,
+    )
+    set_trace_context(run_id="run-sync")
+
+    early = provider.stream([{"role": "user", "content": "early"}], LLMConfig(model="auto/mid"))
+    next(early)
+    early.close()
+    with pytest.raises(Exception):  # noqa: B017 - the provider maps the transport error
+        for _ in provider.stream([{"role": "user", "content": "fail"}], LLMConfig(model="m")):
+            pass
+
+    entries = gateway_routing.pop_run("run-sync")
+    assert [e.get("served_model") for e in entries] == ["served-sync", "served-sync"]
+
+
+async def test_stream_retried_after_an_error_event_names_each_attempts_model():
+    """An error event before the first content chunk retries without stream_options.
+
+    Each attempt is its own HTTP response and entry, so each keeps its model.
+    """
+    from continuum.llm.config import LLMConfig
+    from continuum.llm.providers.openai_provider import OpenAIProvider
+
+    OpenAIProvider._stream_options_rejected.clear()
+    head = json.dumps(
+        {
+            "id": "c0",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "served-first",
+            "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+        }
+    )
+    error = json.dumps({"error": {"message": "stream_options is not supported"}})
+    sse = {**HEADERS, "content-type": "text/event-stream"}
+    bodies = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        bodies.append(body)
+        if "stream_options" in body:
+            return httpx.Response(200, headers=sse, text=f"data: {head}\n\ndata: {error}\n\n")
+        return httpx.Response(200, headers=sse, text=_model_stream("served-second"))
+
+    provider = _gateway_provider(handler)
+    set_trace_context(run_id="run-r")
+    try:
+        chunks = [
+            c.content
+            async for c in provider.astream(
+                [{"role": "user", "content": "q"}], LLMConfig(model="auto/mid")
+            )
+            if c.content
+        ]
+    finally:
+        OpenAIProvider._stream_options_rejected.clear()
+
+    assert chunks == ["x", "x"]
+    assert ["stream_options" in b for b in bodies] == [True, False]
+    entries = gateway_routing.pop_run("run-r")
+    assert [e.get("served_model") for e in entries] == ["served-first", "served-second"]
 
 
 async def test_retries_give_one_entry_per_attempt():
@@ -632,6 +833,7 @@ async def test_tool_call_stream_names_the_model():
         ),
     )
     tool = {"type": "function", "function": {"name": "lookup", "parameters": {}}}
+    set_trace_context(run_id="run-tc")
 
     chunks = [
         c
@@ -642,6 +844,8 @@ async def test_tool_call_stream_names_the_model():
 
     (tool_chunk,) = [c for c in chunks if c.tool_calls]
     assert tool_chunk.model == "gpt-4o-mini"
+    (entry,) = gateway_routing.pop_run("run-tc")
+    assert entry["served_model"] == "gpt-4o-mini"  # filled by the provider, not the runner
 
 
 async def test_model_tier_stream_names_the_model():
@@ -650,16 +854,17 @@ async def test_model_tier_stream_names_the_model():
     from continuum.agent.smart_layer.types import ProductTier
     from continuum.agent.types import Route
     from continuum.agent.workflow.router import RouterAgent
-    from continuum.llm.types import StreamChunk
 
-    async def chat_stream(messages, config, **kwargs):
-        gateway_routing.record(
-            httpx.Response(200, headers={**HEADERS, "content-type": "text/event-stream"})
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={**HEADERS, "content-type": "text/event-stream"},
+            text=_model_stream("gpt-4o-mini"),
         )
-        yield StreamChunk(model="gpt-4o-mini", content="Paris.")
 
+    provider = _gateway_provider(handler)
     llm = MagicMock()
-    llm.chat_stream = chat_stream
+    llm.chat_stream = lambda messages, config, **kwargs: provider.astream(messages, config)
     router = RouterAgent(
         name="tier",
         routes=[Route(agent_name="geo", description="geo", condition="geo")],
@@ -871,3 +1076,139 @@ async def test_early_closed_plain_stream_leaves_no_entries():
     await stream.aclose()
 
     assert not gateway_routing._by_run
+
+
+# ---------------------------------------------------------------------------
+# Nothing is filed under a run that ended
+# ---------------------------------------------------------------------------
+
+
+def _gateway_runner(handler):
+    """A runner whose model calls go through the real gateway provider and hook."""
+    from continuum.agent.runner import AgentRunner
+    from continuum.llm.config import LLMConfig
+
+    provider = _gateway_provider(handler)
+
+    async def chat(messages, config=None, **kwargs):
+        msgs = [m if isinstance(m, dict) else m.model_dump(exclude_none=True) for m in messages]
+        return await provider.acomplete(msgs, LLMConfig(model="auto/mid"))
+
+    llm = MagicMock()
+    llm.is_enabled = True
+    llm.chat = AsyncMock(side_effect=chat)
+    container = MagicMock(
+        llm_client=llm, memory_client=None, session_client=None, tool_executor=None
+    )
+    with patch("continuum.agent.runner.get_container", return_value=container):
+        runner = AgentRunner(
+            llm_client=llm, memory_client=None, session_client=None, tool_executor=None
+        )
+    return runner, provider
+
+
+def _completion_reply(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, headers=HEADERS, json=COMPLETION)
+
+
+async def test_a_direct_call_after_a_run_in_an_app_trace_context_is_not_filed():
+    """An application set its own trace context; runner.run() leaves its run id
+    current, and a direct model call afterwards must not be filed under it."""
+    from continuum.agent.base import BaseAgent
+    from continuum.llm.config import LLMConfig
+    from continuum.observability.trace_context import get_current_run_id
+
+    runner, provider = _gateway_runner(_completion_reply)
+    set_trace_context(trace_id="app-trace", run_id="app-run")
+
+    response = await runner.run(BaseAgent(name="a", instructions="x"), "q")
+    assert len(response.run_artifacts["gateway_routing"]) == 1
+    run_id = get_current_run_id()
+    assert run_id not in (None, "app-run")  # the finished run's id is still current
+
+    await provider.acomplete([{"role": "user", "content": "later"}], LLMConfig(model="auto/mid"))
+
+    assert not gateway_routing._by_run
+
+    # A new run with a fresh id records as usual.
+    again = await runner.run(BaseAgent(name="a", instructions="x"), "q")
+    assert len(again.run_artifacts["gateway_routing"]) == 1
+    assert not gateway_routing._by_run
+
+
+async def test_a_cancelled_parallel_steps_late_reply_is_not_filed():
+    """A ParallelAgent run is cancelled while a step's HTTP call is in flight in
+    its own task (as with a dispatcher); the reply lands after the run removed
+    its entries and must not be filed under it."""
+    import asyncio
+
+    from continuum.agent.base import BaseAgent
+    from continuum.agent.config import ParallelConfig
+    from continuum.agent.types import MergeStrategy
+    from continuum.agent.workflow.parallel import ParallelAgent
+    from continuum.llm.config import LLMConfig
+
+    release = asyncio.Event()
+    in_flight = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if b"slow" in request.content:
+            in_flight.set()
+            await release.wait()
+        return httpx.Response(200, headers=HEADERS, json=COMPLETION)
+
+    runner, provider = _gateway_runner(handler)
+    calls: list[asyncio.Task] = []
+
+    async def chat(messages, config=None, **kwargs):
+        msgs = [m if isinstance(m, dict) else m.model_dump(exclude_none=True) for m in messages]
+        # The HTTP call runs in its own task, in the step's context, and is not
+        # cancelled with the step.
+        call = asyncio.ensure_future(provider.acomplete(msgs, LLMConfig(model="auto/mid")))
+        calls.append(call)
+        return await asyncio.shield(call)
+
+    runner.llm_client.chat = AsyncMock(side_effect=chat)
+    parallel = ParallelAgent(
+        name="par",
+        agents=[
+            BaseAgent(name="fast", instructions="fast"),
+            BaseAgent(name="slow", instructions="slow"),
+        ],
+        parallel_config=ParallelConfig(merge_strategy=MergeStrategy.CONCATENATE),
+    )
+
+    run = asyncio.create_task(runner.run(parallel, "q"))
+    await in_flight.wait()
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    assert not gateway_routing._by_run
+
+    release.set()  # the slow step's reply lands now
+    await asyncio.gather(*calls, return_exceptions=True)
+
+    assert not gateway_routing._by_run
+
+
+def test_a_run_reusing_an_ended_runs_id_records_again():
+    set_trace_context(run_id="run-re")
+    gateway_routing.record(httpx.Response(200, headers=HEADERS))
+    assert len(gateway_routing.pop_run("run-re")) == 1
+
+    gateway_routing.record(httpx.Response(200, headers=HEADERS))  # after the run
+    assert gateway_routing.pop_run("run-re") is None
+
+    gateway_routing.begin_run("run-re")
+    gateway_routing.record(httpx.Response(200, headers=HEADERS))
+    assert len(gateway_routing.pop_run("run-re")) == 1
+
+
+def test_finished_runs_are_bounded_and_reset_in_a_forked_child():
+    for i in range(gateway_routing._MAX_RUNS + 10):
+        gateway_routing.pop_run(f"r{i}")
+    assert len(gateway_routing._finished) == gateway_routing._MAX_RUNS
+    assert "r0" not in gateway_routing._finished
+
+    gateway_routing._reset_after_fork()
+    assert not gateway_routing._finished
