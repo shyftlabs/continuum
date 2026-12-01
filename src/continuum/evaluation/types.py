@@ -257,8 +257,9 @@ def contexts_from_messages(
     and content) is kept once.
 
     Raises ``TypeError`` for anything else (a ``str``, a dict such as
-    ``AgentResponse.to_dict()``, a generator), rather than returning an empty
-    context that would read as "no retrieval".
+    ``AgentResponse.to_dict()``, a generator, a list whose items are not
+    messages such as ``["a", "b"]``), rather than returning an empty context
+    that would read as "no retrieval".
     """
     if isinstance(tools, str):
         raise TypeError("tools must be a list of tool names, not a str")
@@ -274,6 +275,11 @@ def contexts_from_messages(
     seen: set[tuple[str, str]] = set()
     contexts: list[str] = []
     for message in _run_messages(messages):
+        if not isinstance(message, dict) and not hasattr(message, "role"):
+            raise TypeError(
+                "messages must be message dicts or message objects with a role, "
+                f"not {type(message).__name__}"
+            )
         m = message if isinstance(message, dict) else _message_dict(message)
         if m.get("role") == "assistant":
             for call in m.get("tool_calls") or []:

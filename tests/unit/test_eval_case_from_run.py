@@ -232,3 +232,19 @@ def test_unsupported_input_is_rejected(unsupported):
         contexts_from_messages(unsupported())
     with pytest.raises(TypeError):
         EvalCase.from_run("q", unsupported())
+
+
+@pytest.mark.parametrize(
+    "items",
+    [
+        pytest.param(["a", "b"], id="strs"),
+        pytest.param([None], id="none"),
+        pytest.param([*MESSAGES, 42], id="mixed"),
+    ],
+)
+def test_a_list_of_non_messages_is_rejected(items):
+    with pytest.raises(TypeError, match="message dicts or message objects"):
+        contexts_from_messages(items)
+    with pytest.raises(TypeError):
+        EvalCase.from_run("q", items)
+    assert contexts_from_messages([]) == []  # an empty list is still fine
