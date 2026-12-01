@@ -205,3 +205,192 @@ def test_provider_without_generations_still_gets_a_span():
     provider.generation.assert_not_called()
     end = obs.end.call_args.kwargs
     assert "model" not in end and "usage_details" not in end
+
+
+# --- Prompt caching, API keys and span-style backends (final review round) ---
+#
+# These run the real LLMClient.chat_sync and the real provider; the SDK parses
+# the provider's own JSON (OpenAI: only the HTTP transport is replaced).
+
+
+def _http(payload: dict, seen: list | None = None):
+    import httpx
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if seen is not None:
+            seen.append(request)
+        return httpx.Response(200, json=payload)
+
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def _anthropic_provider(payload: dict):
+    # The SDK's own Message type, parsed from the API's JSON; only the network
+    # call is replaced (the SDK's HTTP client class differs across versions).
+    from anthropic.types import Message
+
+    from continuum.llm.providers.anthropic_provider import AnthropicProvider
+
+    provider = AnthropicProvider(api_key="test-key")
+    provider._client = MagicMock()
+    provider._client.messages.create.return_value = Message.model_validate(payload)
+    return provider
+
+
+def _openai_provider(payload: dict, seen: list | None = None):
+    from openai import OpenAI
+
+    from continuum.llm.providers.openai_provider import OpenAIProvider
+
+    provider = OpenAIProvider(api_key="test-key")
+    provider._client = OpenAI(api_key="test-key", http_client=_http(payload, seen))
+    return provider
+
+
+def _chat_sync(provider, config):
+    from continuum.llm.client import LLMClient
+
+    with patch("continuum.llm.client.setup_langfuse"):
+        client = LLMClient(enable_langfuse=False)
+    trace, obs, token = _trace()
+    try:
+        with patch("continuum.llm.client.get_provider", return_value=provider):
+            response = client.chat_sync([{"role": "user", "content": "hi"}], config=config)
+    finally:
+        restore_trace_context(token)
+    return response, trace, obs
+
+
+_ANTHROPIC_CACHED = {
+    "id": "msg_1",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-3-5-haiku-20241022",
+    "content": [{"type": "text", "text": "ok"}],
+    "stop_reason": "end_turn",
+    "stop_sequence": None,
+    "usage": {
+        "input_tokens": 20,
+        "output_tokens": 5,
+        "cache_read_input_tokens": 1000,
+        "cache_creation_input_tokens": 300,
+    },
+}
+
+
+def test_anthropic_cache_tokens_are_counted_and_priced_apart():
+    # Anthropic's input_tokens excludes cache reads and writes, so they were not
+    # counted at all and the cost was understated.
+    from continuum.llm.config import LLMConfig
+
+    response, _, obs = _chat_sync(
+        _anthropic_provider(_ANTHROPIC_CACHED), LLMConfig(model="claude-3-5-haiku-20241022")
+    )
+    assert response.usage.prompt_tokens == 1320
+    assert response.usage.total_tokens == 1325
+    assert response.usage.cache_read_tokens == 1000
+    assert response.usage.cache_write_tokens == 300
+
+    end = obs.end.call_args.kwargs
+    assert end["usage_details"] == {
+        "input": 20,
+        "input_cache_read": 1000,
+        "input_cache_creation": 300,
+        "output": 5,
+        "total": 1325,
+    }
+    # A v2 server reads only `usage`, which has no cache split: whole prompt as input.
+    assert end["usage"] == {"input": 1320, "output": 5, "total": 1325, "unit": "TOKENS"}
+
+
+def test_anthropic_without_cache_is_unchanged():
+    from continuum.llm.config import LLMConfig
+
+    payload = {**_ANTHROPIC_CACHED, "usage": {"input_tokens": 20, "output_tokens": 5}}
+    response, _, obs = _chat_sync(_anthropic_provider(payload), LLMConfig(model="claude-x"))
+    assert response.usage.prompt_tokens == 20
+    assert obs.end.call_args.kwargs["usage_details"] == {"input": 20, "output": 5, "total": 25}
+
+
+_OPENAI_CACHED = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "created": 0,
+    "model": "gpt-4o-mini-2024-07-18",
+    "choices": [
+        {
+            "index": 0,
+            "message": {"role": "assistant", "content": "ok"},
+            "finish_reason": "stop",
+        }
+    ],
+    "usage": {
+        "prompt_tokens": 1200,
+        "completion_tokens": 10,
+        "total_tokens": 1210,
+        "prompt_tokens_details": {"cached_tokens": 1024},
+    },
+}
+
+
+def test_openai_cached_tokens_are_split_out_of_input():
+    # OpenAI counts cached tokens inside prompt_tokens; with no breakdown they
+    # were all priced at the full input rate (overstated).
+    from continuum.llm.config import LLMConfig
+
+    response, _, obs = _chat_sync(_openai_provider(_OPENAI_CACHED), LLMConfig(model="gpt-4o-mini"))
+    assert response.usage.prompt_tokens == 1200
+    assert response.usage.cache_read_tokens == 1024
+
+    end = obs.end.call_args.kwargs
+    assert end["usage_details"] == {
+        "input": 176,
+        "input_cache_read": 1024,
+        "output": 10,
+        "total": 1210,
+    }
+    assert end["usage"] == {"input": 1200, "output": 10, "total": 1210, "unit": "TOKENS"}
+
+
+def test_per_call_api_key_never_reaches_the_trace():
+    # The observation input renders LLMConfig with str(), which included
+    # api_key='...' when a per-call key was set.
+    from continuum.llm.config import LLMConfig
+
+    secret = "sk-per-call-secret-0123456789"
+    seen: list = []
+    config = LLMConfig(model="gpt-4o-mini", api_key=secret)
+    _, trace, obs = _chat_sync(_openai_provider(_OPENAI_CACHED, seen), config)
+
+    sent_to_trace = repr(trace.generation.call_args_list) + repr(obs.end.call_args_list)
+    assert secret not in sent_to_trace
+    assert "gpt-4o-mini" in repr(trace.generation.call_args.kwargs["input"])  # config is there
+    assert secret not in str(config) and secret not in repr(config)
+    assert config.api_key == secret  # still usable by the provider
+
+
+def test_backend_with_span_style_end_still_gets_its_observation_ended():
+    # A custom backend that declares generations but whose end() takes only span
+    # fields raised TypeError on every model call and was never ended.
+    class SpanStyleObservation:
+        def __init__(self):
+            self.ended: list[dict] = []
+
+        def end(self, *, output=None, metadata=None, level=None, status_message=None):
+            self.ended.append({"output": output, "metadata": metadata, "level": level})
+
+    trace = MagicMock(name="trace")
+    obs = SpanStyleObservation()
+    trace.generation.return_value = obs
+
+    @observe(name="llm_chat_sync", as_type="generation")
+    def chat():
+        return _response()
+
+    token = set_trace_context(trace_id="t1", trace_client=trace)
+    try:
+        chat()
+    finally:
+        restore_trace_context(token)
+    assert len(obs.ended) == 1
+    assert obs.ended[0]["level"] == "DEFAULT"

@@ -267,7 +267,10 @@ ToolDefinition(
 ```
 
 ### `Usage`
-`prompt_tokens`, `completion_tokens`, `total_tokens`.
+`prompt_tokens`, `completion_tokens`, `total_tokens`, `cache_read_tokens`,
+`cache_write_tokens`. The two cache counts are prompt tokens read from and
+written to the provider's prompt cache; both are part of `prompt_tokens` (for
+Anthropic too, whose own `input_tokens` leaves them out).
 
 ---
 

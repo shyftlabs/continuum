@@ -349,6 +349,7 @@ class SpanScope:
         self._error: str | None = None
         self._model: str | None = None
         self._usage: dict[str, int] | None = None
+        self._cache_usage: dict[str, int] = {}
         self._completion_start: datetime | None = None
 
     def _create_span(self) -> None:
@@ -474,6 +475,9 @@ class SpanScope:
                 "level": "ERROR" if error else self.level,
                 "status_message": str(error) if error else None,
             }
+            # The plain span fields, kept for a backend whose end() takes no
+            # generation fields (see below).
+            plain_fields = {**fields, "metadata": dict(fields["metadata"])}
             if self._is_generation:
                 # Model and token counts let Langfuse price the call; the first
                 # output time gives time-to-first-token for streamed calls.
@@ -481,7 +485,10 @@ class SpanScope:
                     # Langfuse v3 reads usage_details; a v2 server ignores it and
                     # reads only usage (then estimates tokens from the truncated
                     # input instead). Send both.
-                    fields["usage_details"] = self._usage
+                    # usage_details splits the prompt-cache tokens out of input,
+                    # so each is priced at its own rate. A v2 server has no such
+                    # split: usage keeps the whole prompt as input.
+                    fields["usage_details"] = _usage_details(self._usage, self._cache_usage)
                     fields["usage"] = {**self._usage, "unit": "TOKENS"}
                     if self._model:
                         fields["model"] = self._model
@@ -496,11 +503,23 @@ class SpanScope:
 
             # Try to call end() on the client (works for Langfuse clients)
             if hasattr(self._span_client, "end"):
-                self._span_client.end(**fields)
+                close = self._span_client.end
             # If it doesn't have end(), it might be a different provider type
             # Try to update it if it has an update method
             elif hasattr(self._span_client, "update"):
-                self._span_client.update(**fields)
+                close = self._span_client.update
+            else:
+                close = None
+            if close is not None:
+                try:
+                    close(**fields)
+                except TypeError:
+                    # A custom backend that declares generations but whose end()
+                    # takes only span fields: end it as a span rather than
+                    # leaving it open.
+                    if fields.keys() == plain_fields.keys():
+                        raise
+                    close(**plain_fields)
 
         except Exception as e:
             logger.warning("Failed to end span '%s': %s", self.name, e)
@@ -532,6 +551,14 @@ class SpanScope:
             total = int(getattr(usage, "total_tokens", 0) or 0) or prompt + completion
             if prompt or completion:
                 self._usage = {"input": prompt, "output": completion, "total": total}
+                # Prompt-cache tokens (part of prompt_tokens) are priced apart.
+                cache_read = _token_count(getattr(usage, "cache_read_tokens", 0))
+                cache_write = _token_count(getattr(usage, "cache_write_tokens", 0))
+                self._cache_usage = {}
+                if cache_read:
+                    self._cache_usage["input_cache_read"] = cache_read
+                if cache_write:
+                    self._cache_usage["input_cache_creation"] = cache_write
 
     def mark_first_output(self) -> None:
         """Note when a streamed call produced its first output (once)."""
@@ -582,6 +609,24 @@ class SpanScope:
 # =============================================================================
 # Utility Functions
 # =============================================================================
+
+
+def _token_count(value: Any) -> int:
+    """A token count: a non-negative int, else 0."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def _usage_details(usage: dict[str, int], cache: dict[str, int]) -> dict[str, int]:
+    """Langfuse usage_details: input without the cached prompt tokens, plus those apart.
+
+    The cache keys are the ones Langfuse prices prompt-cache tokens by
+    (``input_cache_read``, ``input_cache_creation``).
+    """
+    if not cache:
+        return dict(usage)
+    details = {**usage, "input": max(0, usage["input"] - sum(cache.values()))}
+    details.update(cache)
+    return details
 
 
 def truncate_data(data: Any, max_size: int = MAX_TRACE_DATA_SIZE) -> Any:
