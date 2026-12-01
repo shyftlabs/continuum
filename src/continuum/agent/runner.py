@@ -760,6 +760,15 @@ class AgentRunner:
                     tags=tags,
                     require_session=require_session,
                 )
+            except asyncio.CancelledError:
+                # Cancelled from outside (a ParallelAgent timeout, a closed
+                # stream): end the step so a progress UI stops waiting on it.
+                sink.emit(
+                    EventType.AGENT_END,
+                    agent.name,
+                    {"step": True, "status": ResponseStatus.CANCELLED.value},
+                )
+                raise
             except Exception as e:
                 sink.emit(
                     EventType.AGENT_END,
@@ -1355,6 +1364,9 @@ class AgentRunner:
                     continue
                 getter.cancel()
                 break
+            # A step cancelled by a timeout can still be unwinding: its own
+            # AGENT_END would come after we stop reading, so end it here.
+            sink.close_open_steps()
             while not sink.queue.empty():
                 yield sink.queue.get_nowait()
             try:
