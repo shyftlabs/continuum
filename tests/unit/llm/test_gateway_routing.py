@@ -29,6 +29,10 @@ Covers:
 - calls sent through either dispatcher are filed under their own run, started
   lazily or at startup; entries per run are capped
 - a cancelled plain run and an early-closed plain stream leave no entries
+- nothing is filed under a run that ended: not a direct call after runner.run()
+  with an application trace context set, not a cancelled ParallelAgent step's
+  reply that lands later; a run that reuses the id records again; a forked
+  child forgets the finished runs
 """
 
 from __future__ import annotations
@@ -77,6 +81,7 @@ STREAM = (
 @pytest.fixture(autouse=True)
 def _clean():
     gateway_routing._by_run.clear()
+    gateway_routing._finished.clear()
     clear_trace_context()
     yield
     gateway_routing._by_run.clear()
@@ -1023,3 +1028,139 @@ async def test_early_closed_plain_stream_leaves_no_entries():
     await stream.aclose()
 
     assert not gateway_routing._by_run
+
+
+# ---------------------------------------------------------------------------
+# Nothing is filed under a run that ended
+# ---------------------------------------------------------------------------
+
+
+def _gateway_runner(handler):
+    """A runner whose model calls go through the real gateway provider and hook."""
+    from continuum.agent.runner import AgentRunner
+    from continuum.llm.config import LLMConfig
+
+    provider = _gateway_provider(handler)
+
+    async def chat(messages, config=None, **kwargs):
+        msgs = [m if isinstance(m, dict) else m.model_dump(exclude_none=True) for m in messages]
+        return await provider.acomplete(msgs, LLMConfig(model="auto/mid"))
+
+    llm = MagicMock()
+    llm.is_enabled = True
+    llm.chat = AsyncMock(side_effect=chat)
+    container = MagicMock(
+        llm_client=llm, memory_client=None, session_client=None, tool_executor=None
+    )
+    with patch("continuum.agent.runner.get_container", return_value=container):
+        runner = AgentRunner(
+            llm_client=llm, memory_client=None, session_client=None, tool_executor=None
+        )
+    return runner, provider
+
+
+def _completion_reply(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, headers=HEADERS, json=COMPLETION)
+
+
+async def test_a_direct_call_after_a_run_in_an_app_trace_context_is_not_filed():
+    """An application set its own trace context; runner.run() leaves its run id
+    current, and a direct model call afterwards must not be filed under it."""
+    from continuum.agent.base import BaseAgent
+    from continuum.llm.config import LLMConfig
+    from continuum.observability.trace_context import get_current_run_id
+
+    runner, provider = _gateway_runner(_completion_reply)
+    set_trace_context(trace_id="app-trace", run_id="app-run")
+
+    response = await runner.run(BaseAgent(name="a", instructions="x"), "q")
+    assert len(response.run_artifacts["gateway_routing"]) == 1
+    run_id = get_current_run_id()
+    assert run_id not in (None, "app-run")  # the finished run's id is still current
+
+    await provider.acomplete([{"role": "user", "content": "later"}], LLMConfig(model="auto/mid"))
+
+    assert not gateway_routing._by_run
+
+    # A new run with a fresh id records as usual.
+    again = await runner.run(BaseAgent(name="a", instructions="x"), "q")
+    assert len(again.run_artifacts["gateway_routing"]) == 1
+    assert not gateway_routing._by_run
+
+
+async def test_a_cancelled_parallel_steps_late_reply_is_not_filed():
+    """A ParallelAgent run is cancelled while a step's HTTP call is in flight in
+    its own task (as with a dispatcher); the reply lands after the run removed
+    its entries and must not be filed under it."""
+    import asyncio
+
+    from continuum.agent.base import BaseAgent
+    from continuum.agent.config import ParallelConfig
+    from continuum.agent.types import MergeStrategy
+    from continuum.agent.workflow.parallel import ParallelAgent
+    from continuum.llm.config import LLMConfig
+
+    release = asyncio.Event()
+    in_flight = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if b"slow" in request.content:
+            in_flight.set()
+            await release.wait()
+        return httpx.Response(200, headers=HEADERS, json=COMPLETION)
+
+    runner, provider = _gateway_runner(handler)
+    calls: list[asyncio.Task] = []
+
+    async def chat(messages, config=None, **kwargs):
+        msgs = [m if isinstance(m, dict) else m.model_dump(exclude_none=True) for m in messages]
+        # The HTTP call runs in its own task, in the step's context, and is not
+        # cancelled with the step.
+        call = asyncio.ensure_future(provider.acomplete(msgs, LLMConfig(model="auto/mid")))
+        calls.append(call)
+        return await asyncio.shield(call)
+
+    runner.llm_client.chat = AsyncMock(side_effect=chat)
+    parallel = ParallelAgent(
+        name="par",
+        agents=[
+            BaseAgent(name="fast", instructions="fast"),
+            BaseAgent(name="slow", instructions="slow"),
+        ],
+        parallel_config=ParallelConfig(merge_strategy=MergeStrategy.CONCATENATE),
+    )
+
+    run = asyncio.create_task(runner.run(parallel, "q"))
+    await in_flight.wait()
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    assert not gateway_routing._by_run
+
+    release.set()  # the slow step's reply lands now
+    await asyncio.gather(*calls, return_exceptions=True)
+
+    assert not gateway_routing._by_run
+
+
+def test_a_run_reusing_an_ended_runs_id_records_again():
+    set_trace_context(run_id="run-re")
+    gateway_routing.record(httpx.Response(200, headers=HEADERS))
+    assert len(gateway_routing.pop_run("run-re")) == 1
+
+    gateway_routing.record(httpx.Response(200, headers=HEADERS))  # after the run
+    assert gateway_routing.pop_run("run-re") is None
+
+    gateway_routing.begin_run("run-re")
+    gateway_routing.record(httpx.Response(200, headers=HEADERS))
+    assert len(gateway_routing.pop_run("run-re")) == 1
+
+
+def test_finished_runs_are_bounded_and_reset_in_a_forked_child():
+    for i in range(gateway_routing._MAX_RUNS + 10):
+        gateway_routing.pop_run(f"r{i}")
+    assert len(gateway_routing._finished) == gateway_routing._MAX_RUNS
+    assert "r0" not in gateway_routing._finished
+
+    gateway_routing._reset_after_fork()
+    assert not gateway_routing._finished

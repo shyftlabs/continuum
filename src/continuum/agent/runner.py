@@ -392,6 +392,9 @@ class AgentRunner:
                 )
 
         run_state = await self._context_service.create_run_state(agent, context)
+        # Gateway calls are filed under this run id again, also when a caller
+        # reuses the id of a run that already ended.
+        gateway_routing.begin_run(context.run_id)
         input_preview = input if isinstance(input, str) else str(input)[:500]
         run_state.owns_trace = await self._lifecycle.start_trace(
             agent, context, run_state, input_preview

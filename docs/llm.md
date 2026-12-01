@@ -78,11 +78,14 @@ built-in workflow's `execute()` called directly on a new context, only the
 steps' calls are listed, not the workflow's own. A custom workflow's result is attached to only when it is an
 `AgentResponse` (on a copy); any other result is returned unchanged. A failed
 or cancelled run returns no response, so it lists nothing, and its entries are
-removed when it ends. Two cases stay in the in-process store until evicted
-(it keeps the latest 1024 runs): a call whose HTTP response arrives after a
-cancel (a step of a `ParallelAgent` cut off by its timeout), and, with an
-application trace context set, a direct `LLMClient.chat()` after
-`runner.run()` in the same task, which is filed under the finished run's id.
+removed when it ends. Nothing more is filed under a run that has ended: not a
+call whose HTTP response arrives after the run (a step of a cancelled
+`ParallelAgent` still in flight), and not, with an application trace context
+set, a direct `LLMClient.chat()` after `runner.run()` in the same task, where
+the finished run's id is still the current one. A reply that lands while the
+run is still going (a branch cut off by a `ParallelAgent` timeout inside a
+longer workflow) is listed with that run. A run that starts again with the
+same id records again.
 
 ```python
 resp = await runner.run(agent, "What is NAV?")
