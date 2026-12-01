@@ -39,6 +39,8 @@ class LLMConfig(BaseModel):
     timeout: int = Field(default_factory=lambda: settings.llm_request_timeout)
     max_retries: int = Field(default_factory=lambda: settings.llm_max_retries)
     enable_fallback: bool = Field(default_factory=lambda: settings.llm_enable_fallback)
+    # Send stream_options.include_usage on OpenAI-compatible streams.
+    stream_include_usage: bool = Field(default_factory=lambda: settings.llm_stream_include_usage)
 
     # Response Format
     # Accepts a dict (json_object / json_schema) or a Pydantic model class; a
@@ -53,7 +55,9 @@ class LLMConfig(BaseModel):
 
     # Advanced provider options
     api_base: str | None = None
-    api_key: str | None = None
+    # repr=False: str(config) and repr(config) leave the key out, so it cannot
+    # reach a log line or a trace that renders the config as text.
+    api_key: str | None = Field(default=None, repr=False)
     api_version: str | None = None
     custom_llm_provider: str | None = None
 
@@ -119,6 +123,11 @@ class LLMConfig(BaseModel):
             # predate the field. Missing => None => the SDK call is unchanged.
             extra_body=getattr(agent, "extra_body", None),
         )
+        # The agent's own setting, if it has one; otherwise the field's default
+        # (LLM_STREAM_INCLUDE_USAGE) stays.
+        stream_include_usage = getattr(agent, "stream_include_usage", None)
+        if isinstance(stream_include_usage, bool):
+            config.stream_include_usage = stream_include_usage
 
         if agent.enable_json_mode:
             response_format = cls._legacy_json_response_format(agent)
