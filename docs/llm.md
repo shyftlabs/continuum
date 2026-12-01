@@ -223,6 +223,7 @@ A Pydantic model with full provider-agnostic settings.
 | `timeout` | `int` | `settings.llm_request_timeout` | Per-attempt seconds (not total). The whole call is hard-bounded at ~`timeout × (max_retries + 1)` + backoff via an overall deadline. |
 | `max_retries` | `int` | `settings.llm_max_retries` | SDK-level retries per call (wired into the provider client). Set `0` to make `timeout` a true single-attempt ceiling. |
 | `enable_fallback` | `bool` | `settings.llm_enable_fallback` | |
+| `stream_include_usage` | `bool` | `settings.llm_stream_include_usage` | Send `stream_options.include_usage` on OpenAI-compatible streams. `False` for a server that fails on the field. For agents, set `BaseAgent(stream_include_usage=False)`; `LLMConfig.from_agent_config` carries it (unset follows `LLM_STREAM_INCLUDE_USAGE`) |
 | `response_format` | `dict \| type[BaseModel] \| None` | `None` | Structured output |
 | `json_mode` | `bool` | `False` | Simple `json_object` mode |
 | `user` | `str \| None` | `None` | Forwarded for billing |
@@ -283,6 +284,22 @@ ChatMessage(
 - `tool_calls: list[ToolCall] | None`
 - `finish_reason: str | None`
 - `is_finished: bool`
+- `usage: Usage | None` — on the closing chunk of an OpenAI-compatible stream
+
+OpenAI-compatible providers send `stream_options.include_usage` on every stream so the
+closing chunk carries token usage. If the stream fails to open with a 400, 422 or 501
+(or a 500 that names `stream_options`), the call is retried once without the field. If
+that retry opens, the server and model are remembered for the rest of the process and
+later streams to them skip the field (and report no usage) for one hour, after which it
+is sent again, so a server that gains support gets usage back without a restart. If the
+retry fails too, its error is raised and nothing is remembered.
+
+A server that accepts the request and rejects the field in an error event (a 200, then
+an SSE error) is retried once without the field if the event arrives before the first
+chunk is yielded; the skip is remembered only if that retry completes and the event named
+`stream_options` or `include_usage`. Once a chunk has been yielded, a retry could repeat
+output, so the error is raised. For such a server set `LLM_STREAM_INCLUDE_USAGE=false`,
+`BaseAgent(stream_include_usage=False)` or `LLMConfig(stream_include_usage=False)`.
 
 ### `ToolDefinition`
 ```python

@@ -13,6 +13,7 @@ from collections.abc import AsyncIterator
 from contextlib import aclosing
 from typing import TYPE_CHECKING, Any
 
+from continuum.agent import types as agent_types
 from continuum.agent.base import BaseAgent
 from continuum.agent.config import RunnerConfig
 from continuum.agent.exceptions import (
@@ -26,6 +27,7 @@ from continuum.agent.execution.executor import (
     _MAX_STRUCTURED_OUTPUT_RETRIES,
     Executor,
     _enrich_config_for_gateway,
+    _usage_with_model,
 )
 from continuum.agent.execution.handoff_executor import HandoffExecutor
 from continuum.agent.execution.message_builder import MessageBuilder
@@ -1371,7 +1373,11 @@ class AgentRunner:
                     type=EventType.RUN_END,
                     agent_name=agent.name,
                     run_id=context.run_id,
-                    data={"content": "", "turn_count": 0},
+                    data={
+                        "content": "",
+                        "turn_count": 0,
+                        "usage": agent_types.TokenUsage().to_dict(),
+                    },
                     trace_id=context.trace_id,
                 )
                 raise
@@ -1525,6 +1531,7 @@ class AgentRunner:
                 data={
                     "content": _content,
                     "turn_count": response.turn_count,
+                    "usage": response.usage.to_dict(),
                     **_gateway_routing_data(response),
                 },
                 trace_id=response.trace_id,
@@ -1564,7 +1571,7 @@ class AgentRunner:
                 type=EventType.RUN_END,
                 agent_name=agent.name,
                 run_id=_run_id,
-                data={"content": "", "turn_count": 0},
+                data={"content": "", "turn_count": 0, "usage": agent_types.TokenUsage().to_dict()},
                 trace_id=trace_id,
             )
             return
@@ -1589,6 +1596,9 @@ class AgentRunner:
             raise
 
         turn = 0
+        # Summed from the usage each provider reports on a stream's closing chunk,
+        # plus any handoff child's usage. Set before the try so every RUN_END has it.
+        stream_usage = agent_types.TokenUsage()
         # Publish the run's policy context so every llm_client.chat() in this
         # streaming run is gated by the data-label model-routing policy. A fresh
         # Headroom compressor rides the same boundary so CCR retrieve
@@ -1769,7 +1779,12 @@ class AgentRunner:
                     type=EventType.RUN_END,
                     agent_name=agent.name,
                     run_id=ctx.run_id,
-                    data={"content": content, "turn_count": 1, **_gateway_routing_data(response)},
+                    data={
+                        "content": content,
+                        "turn_count": 1,
+                        "usage": response.usage.to_dict(),
+                        **_gateway_routing_data(response),
+                    },
                     trace_id=ctx.trace_id,
                 )
                 return
@@ -1779,6 +1794,7 @@ class AgentRunner:
             tool_rounds = ToolRoundTracker(agent)
             while turn < ctx.max_turns:
                 turn += 1
+                turn_usage = agent_types.TokenUsage()
                 # Filtered tools set by message_builder via apply_tool_attention.
                 tools = (
                     ctx.metadata.get("_filtered_tools") if ctx.metadata else None
@@ -1822,6 +1838,8 @@ class AgentRunner:
                 ):
                     if chunk.model:
                         last_seen_model = chunk.model
+                    if getattr(chunk, "usage", None):
+                        turn_usage = turn_usage.add(_usage_with_model(chunk, agent.model))
                     if chunk.content:
                         content_parts.append(chunk.content)
                         if "NEED_TOOL:" not in chunk.content and not scanners_active:
@@ -1877,6 +1895,8 @@ class AgentRunner:
                         ):
                             if chunk.model:
                                 last_seen_model = chunk.model
+                            if getattr(chunk, "usage", None):
+                                turn_usage = turn_usage.add(_usage_with_model(chunk, agent.model))
                             if chunk.content:
                                 content_parts.append(chunk.content)
                                 if not scanners_active:
@@ -1916,6 +1936,7 @@ class AgentRunner:
                 # record this turn's LLM decision, BEFORE appending the assistant
                 # message below. Records every turn — including the final no-tool
                 # turn — so a streamed run is inspectable and forkable.
+                stream_usage = stream_usage.add(turn_usage)
                 _agent_stack = run_state.get_agent_stack_snapshot()
                 _snapshot = capture_snapshot(ctx.recorder, llm_messages)
                 llm_step_id = record_llm_turn(
@@ -1924,7 +1945,7 @@ class AgentRunner:
                     turn,
                     content=content,
                     has_tool_calls=bool(tool_calls),
-                    usage=None,
+                    usage=turn_usage,
                     snapshot=_snapshot,
                     agent_stack=_agent_stack,
                     data_labels=ctx.data_labels,
@@ -2066,7 +2087,11 @@ class AgentRunner:
                                     type=EventType.RUN_END,
                                     agent_name=agent.name,
                                     run_id=ctx.run_id,
-                                    data={"content": "", "turn_count": turn},
+                                    data={
+                                        "content": "",
+                                        "turn_count": turn,
+                                        "usage": stream_usage.to_dict(),
+                                    },
                                     trace_id=ctx.trace_id,
                                 )
                                 return
@@ -2096,11 +2121,18 @@ class AgentRunner:
                                     type=EventType.RUN_END,
                                     agent_name=agent.name,
                                     run_id=ctx.run_id,
-                                    data={"content": "", "turn_count": turn},
+                                    data={
+                                        "content": "",
+                                        "turn_count": turn,
+                                        "usage": stream_usage.to_dict(),
+                                    },
                                     trace_id=ctx.trace_id,
                                 )
                                 return
 
+                            if handoff_result.response:
+                                # The child run's usage, as the non-streaming loop adds it.
+                                stream_usage = stream_usage.add(handoff_result.response.usage)
                             handoff_content = (
                                 handoff_result.response.content if handoff_result.response else ""
                             )
@@ -2227,11 +2259,11 @@ class AgentRunner:
                         log_content(structured_output_error),
                     )
 
-            # NOTE: no usage= is passed — streamed runs carry an EMPTY TokenUsage
-            # (zero totals, no model_usage). Callers must NOT rely on streamed
-            # responses for billing/metering.
+            # Usage comes from each stream's closing chunk; a provider that does not
+            # report it leaves the totals at zero.
             response = AgentResponse(
                 content=content,
+                usage=stream_usage,
                 structured_output=structured_output,
                 structured_output_error=structured_output_error,
                 run_id=ctx.run_id,
@@ -2276,6 +2308,7 @@ class AgentRunner:
                     if structured_output
                     else None,
                     "structured_output_error": structured_output_error,
+                    "usage": stream_usage.to_dict(),
                     **_gateway_routing_data(response),
                 },
                 trace_id=ctx.trace_id,
@@ -2295,7 +2328,7 @@ class AgentRunner:
                 type=EventType.RUN_END,
                 agent_name=agent.name,
                 run_id=ctx.run_id,
-                data={"content": "", "turn_count": turn},
+                data={"content": "", "turn_count": turn, "usage": stream_usage.to_dict()},
                 trace_id=ctx.trace_id,
             )
 
