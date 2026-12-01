@@ -27,6 +27,7 @@ from continuum.llm.exceptions import (
     LLMAuthenticationError,
     LLMContentFilterError,
     LLMContextLengthError,
+    LLMError,
     LLMInvalidRequestError,
     LLMRateLimitError,
 )
@@ -65,6 +66,11 @@ _PERMANENT_ERRORS: tuple[type, ...] = (
 # Subclasses of the above that a retry can fix: the session store may come back.
 _TRANSIENT_ERRORS: tuple[type, ...] = (SessionConnectionError,)
 
+# HTTP statuses of a provider error under an ``LLMError`` that a retry cannot
+# fix: forbidden (403), unknown model or endpoint (404), unprocessable (422).
+# The providers wrap these in a plain ``LLMError``, so the status is checked.
+_PERMANENT_PROVIDER_STATUSES = frozenset({403, 404, 422})
+
 # Longest wait before the next attempt that a rate limit's ``retry_after`` sets.
 _MAX_RATE_LIMIT_DELAY = 300.0  # seconds
 
@@ -88,22 +94,36 @@ def _error_chain(error: BaseException, *, context: bool = False) -> list[Any]:
     return chain
 
 
+def _status_code(error: Any) -> int | None:
+    """The HTTP status a provider SDK error carries (``status_code``), if any."""
+    code = getattr(error, "status_code", None)
+    return code if isinstance(code, int) else None
+
+
 def _is_permanent(error: BaseException) -> bool:
     """True for an agent error that a retry cannot fix.
 
     The runner and the LLM client wrap errors (``AgentExecutionError``,
     ``original_error``, ``raise ... from``), so the whole chain is checked.
     An ``ApplicationError(non_retryable=True)`` anywhere in it, for example
-    from a tool, is honoured: its author asked for it not to run again.
+    from a tool, is honoured: its author asked for it not to run again. A
+    provider's 403, 404 or 422 under an ``LLMError`` is permanent too.
     """
     if any(
         isinstance(e, ApplicationError) and e.non_retryable
         for e in _error_chain(error, context=True)
     ):
         return True
+    chain = _error_chain(error)
+    if any(
+        isinstance(e, _PERMANENT_ERRORS) and not isinstance(e, _TRANSIENT_ERRORS) for e in chain
+    ):
+        return True
     return any(
-        isinstance(e, _PERMANENT_ERRORS) and not isinstance(e, _TRANSIENT_ERRORS)
-        for e in _error_chain(error)
+        _status_code(inner) in _PERMANENT_PROVIDER_STATUSES
+        for e in chain
+        if isinstance(e, LLMError)
+        for inner in _error_chain(e)[1:]
     )
 
 
@@ -218,10 +238,12 @@ async def run_agent_activity(params: AgentActivityParams) -> AgentActivityResult
                 next_retry_delay=timedelta(seconds=max(1.0, float(retry_after))),
             )
         result = AgentActivityResult.from_agent_response(response)
-        # A returned response is final (it is not retried), so failures held
-        # during the run, e.g. by a workflow agent's sub-agents, count now.
-        for breaker in held:
-            breaker.record_failure()
+        # A returned error response is final (it is not retried), so failures
+        # held during the run, e.g. by a workflow agent's sub-agents, count now.
+        # A successful response has already reset the breaker, as on ``dev``.
+        if result.status == "error":
+            for breaker in held:
+                breaker.record_failure()
         return result
     except Exception as e:
         if not params.raise_on_error:

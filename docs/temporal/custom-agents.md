@@ -130,12 +130,14 @@ raises instead, so the step's retry policy (`retries`, default 3, with backoff)
 applies. Errors a retry cannot fix are not
 retried: an unregistered agent, max turns, a policy denial, a configuration
 error, a blocked input, an authentication, context-length, invalid-request or
-content-filter error from the model, and a session error other than a lost
+content-filter error from the model, a provider's 403 (forbidden), 404
+(unknown model) or 422 response, and a session error other than a lost
 connection, also when the runner wraps them, and an `ApplicationError` raised
 with `non_retryable=True` (for example by a tool). A rate limit with
 `retry_after` waits that long (at most 5 minutes) before the next attempt. An
 open circuit breaker is retried after its cooldown, and a step's failed
-attempts count once toward the breaker. Only raised errors are retried: an
+attempts count once toward the breaker. A workflow agent's failed sub-agents
+count toward it only when the step returns an error response. Only raised errors are retried: an
 error response the agent returns (a validation failure, an invalid id, a
 workflow agent's error response) is the step's result on its first attempt.
 When the retries run out, the step's `error` text is the same as without

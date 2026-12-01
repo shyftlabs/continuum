@@ -1241,3 +1241,155 @@ async def test_returned_error_responses_count_toward_the_circuit_breaker(runner,
 
     assert fake.calls["research"] == 5
     assert fake.cb.failure_count == 5
+
+
+def _parallel_runner(*sub_agents: str):
+    """A real AgentRunner with a ParallelAgent "research" over ``sub_agents``.
+
+    A sub-agent whose name starts with "fail" gets a model timeout; the others
+    answer. Registered like the ``runner`` fixture's agents.
+    """
+    from unittest.mock import AsyncMock, MagicMock
+
+    from continuum.agent.config import ParallelConfig, RunnerConfig
+    from continuum.agent.runner import AgentRunner
+    from continuum.agent.types import MergeStrategy
+    from continuum.agent.workflow import ParallelAgent
+    from continuum.llm.types import LLMResponse
+
+    async def chat(messages, **kw):
+        if "FAIL" in str(messages):
+            raise RuntimeError("model timeout")
+        return LLMResponse(model="gpt-4o-mini", content="ok", role="assistant")
+
+    llm = MagicMock()
+    llm.chat = AsyncMock(side_effect=chat)
+    off = MagicMock()
+    off.is_enabled = False
+    real = AgentRunner(
+        llm_client=llm,
+        memory_client=off,
+        session_client=off,
+        config=RunnerConfig(persist_state=False),
+    )
+    agents = [
+        BaseAgent(name=n, instructions="FAIL" if n.startswith("fail") else "Answer.")
+        for n in sub_agents
+    ]
+    reset_agent_registry()
+    registry = get_agent_registry()
+    registry.register(
+        ParallelAgent(
+            name="research",
+            agents=agents,
+            parallel_config=ParallelConfig(merge_strategy=MergeStrategy.CONCATENATE),
+        )
+    )
+    registry.register(BaseAgent(name="write", instructions="Answer."))
+    registry.set_runner_factory(lambda: real)
+    return real._circuit_breaker
+
+
+@pytest.mark.parametrize("raise_on_error", [True, False])
+async def test_successful_parallel_step_with_a_failed_sub_agent_leaves_the_breaker_at_0(
+    raise_on_error,
+):
+    """Held sub-agent failures were counted on every returned response, so a
+    successful step left one failure per failed sub-agent; dev leaves 0."""
+    try:
+        breaker = _parallel_runner("fail-a", "ok-b")
+
+        result = await _activity(raise_on_error=raise_on_error)
+
+        assert result.status == "success"
+        assert breaker.failure_count == 0
+    finally:
+        reset_agent_registry()
+
+
+async def test_successful_parallel_steps_do_not_open_the_breaker_for_other_runs():
+    """On a real worker, opted-in steps with failed sub-agents opened the shared
+    breaker, and a default run on the same worker then got "Circuit breaker is open"."""
+    try:
+        breaker = _parallel_runner("fail-a", "fail-b", "fail-c", "ok-d")
+        for _ in range(3):
+            result = await _run(
+                SequentialAgentWorkflow.run, _seq("research", retry_agent_errors=True)
+            )
+            assert result.status == "completed"
+        assert breaker.failure_count == 0
+
+        result = await _run(SequentialAgentWorkflow.run, _seq("write"))
+
+        assert result.status == "completed"
+        assert result.step_results[0].status == "success"
+    finally:
+        reset_agent_registry()
+
+
+@pytest.mark.parametrize("raise_on_error", [True, False])
+async def test_all_sub_agents_failing_still_counts_toward_the_breaker(raise_on_error):
+    """Tom's case: an "All parallel agents failed" response counts its failures."""
+    try:
+        breaker = _parallel_runner("fail-a", "fail-b")
+
+        result = await _activity(raise_on_error=raise_on_error)
+
+        assert result.status == "error"
+        assert breaker.failure_count == 2
+    finally:
+        reset_agent_registry()
+
+
+def _provider_error(status: int, sdk: str = "openai") -> Exception:
+    """The ``LLMError`` a provider raises for an HTTP ``status``, as the runner wraps it."""
+    import httpx
+
+    if sdk == "openai":
+        import openai as module
+
+        from continuum.llm.providers.openai_provider import OpenAIProvider as Provider
+    else:
+        import anthropic as module
+
+        from continuum.llm.providers.anthropic_provider import AnthropicProvider as Provider
+
+    response = httpx.Response(status, request=httpx.Request("POST", "https://llm.test/v1"))
+    sdk_error = module.APIStatusError(f"status {status}", response=response, body=None)
+    try:
+        Provider(api_key="test")._handle_exception(sdk_error, "some-model")
+    except Exception as e:
+        return _as_the_runner_raises(e)
+    raise AssertionError("the provider did not raise")
+
+
+@pytest.mark.parametrize("sdk", ["openai", "anthropic"])
+@pytest.mark.parametrize("status", [403, 404, 422], ids=["forbidden", "unknown-model", "422"])
+async def test_provider_403_404_422_are_not_retried(runner, status, sdk):
+    """A provider 404 (unknown model), 403 or 422 is a plain LLMError and was
+    retried three times."""
+    fake = runner(research=99)
+    fake.raises = _provider_error(status, sdk)
+
+    with pytest.raises(ApplicationError) as exc:
+        await _activity(raise_on_error=True)
+    assert exc.value.non_retryable
+
+    fake.calls.clear()
+    result = await _run(
+        SequentialAgentWorkflow.run, _seq("research", "write", retry_agent_errors=True)
+    )
+
+    assert fake.calls["research"] == 1
+    assert result.step_results[0].status == "error"
+    assert result.content == "q>write"
+
+
+@pytest.mark.parametrize("status", [409, 500, 503])
+async def test_other_provider_statuses_are_still_retried(runner, status):
+    runner(research=99).raises = _provider_error(status)
+
+    with pytest.raises(ApplicationError) as exc:
+        await _activity(raise_on_error=True)
+
+    assert not exc.value.non_retryable
