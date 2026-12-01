@@ -22,6 +22,8 @@ These tests pin down the fix:
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 # ---------------------------------------------------------------------------
@@ -162,7 +164,9 @@ class TestApprovalAuthorizationWorkflow:
 
         @activity.defn(name="send_notification_activity")
         async def fake_send_notification(params) -> None:  # noqa: ANN001
-            return None
+            # Slow enough that the approval is listed as pending well before
+            # the step starts waiting for a decision.
+            await asyncio.sleep(0.3)
 
         @activity.defn(name="run_agent_activity")
         async def fake_run_agent(params):  # noqa: ANN001 - unused in approval-only flow
@@ -188,13 +192,18 @@ class TestApprovalAuthorizationWorkflow:
                     task_queue=task_queue,
                 )
 
-                # Wait for the approval to register, then grab its real request_id.
+                # Wait until the step is waiting for a decision, then grab its real
+                # request_id. The approval is listed while its notification is still
+                # being sent, and the step clears any decision when it starts to wait,
+                # so a signal sent before then is lost and the step times out.
                 request_id = None
-                for _ in range(50):
+                for _ in range(200):
                     pending = await handle.query(AgentWorkflow.get_pending_approvals)
-                    if pending:
+                    status = await handle.query(AgentWorkflow.get_status)
+                    if pending and status["status"] == "waiting_for_approval":
                         request_id = pending[0]["request_id"]
                         break
+                    await asyncio.sleep(0.05)
                 assert request_id is not None, "approval step never became pending"
 
                 for attempt in attempts:
