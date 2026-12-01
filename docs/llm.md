@@ -86,6 +86,9 @@ the finished run's id is still the current one. A reply that lands while the
 run is still going (a branch cut off by a `ParallelAgent` timeout inside a
 longer workflow) is listed with that run. A run that starts again with the
 same id records again.
+Give concurrent runs their own ids: if two runs outside a workflow share one
+id at the same time, the first to end stops the other's later calls from
+being listed.
 
 ```python
 resp = await runner.run(agent, "What is NAV?")
