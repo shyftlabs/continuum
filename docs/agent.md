@@ -199,6 +199,33 @@ async for event in runner.run_stream(agent, "Tell me a story"):
 > `CONTENT_DELTA` + `CONTENT_COMPLETE`, still wrapped in the normal
 > `RUN_START … RUN_END` events, so streaming callers keep working.
 
+Pass `stream_steps=True` to see a workflow's progress while it runs. Each step
+then sends `AGENT_START`, its tool calls (`TOOL_CALL_START` / `TOOL_CALL_END`
+with `tool_name` and `success`) and `AGENT_END` (with the step's `content` and
+`status`) as it happens, ahead of the final result. Step events carry
+`data["step"] = True` and `data["workflow"]` (the workflow's name), and use the
+workflow's `run_id`; `event.agent_name` is the step's agent. The final answer
+still arrives as the workflow's own `CONTENT_DELTA` / `CONTENT_COMPLETE`, so a UI
+that shows text should skip step events or show them as progress:
+
+```python
+async for event in runner.run_stream(pipeline, "Analyse fund X", stream_steps=True):
+    if event.data.get("step"):
+        if event.type == EventType.AGENT_START:
+            show_progress(f"{event.agent_name} working…")
+        elif event.type == EventType.TOOL_CALL_START:
+            show_progress(f"{event.agent_name}: {event.data['tool_name']}")
+    elif event.type == EventType.CONTENT_DELTA:
+        print(event.data["content"], end="")
+```
+
+Each step also has a `data["step_id"]` (1, 2, 3, ... in start order) on its
+`AGENT_START` / `AGENT_END` and on its tool events, so two steps of the same
+agent running at once (for example in a `ParallelAgent` or `DAGAgent`) can be
+told apart. If the workflow raises, the stream sends `RUN_ERROR` and `RUN_END`
+with the same `run_id`, then raises the error. Closing or cancelling the stream
+early stops the workflow.
+
 ### Runner methods
 
 - `register_agent(agent)` — required for handoff targets
@@ -914,6 +941,38 @@ agent = BaseAgent(
 
 Hooks run synchronously inside the runner. Keep them lightweight; for
 heavy work use `@observe` or push to a queue.
+
+### Steering after tool calls
+
+`AgentConfig.after_tool_round` runs after each round of tool calls with what
+the tools returned (`ToolRound`: this round's results, the run's history,
+`tools_used`). Return a string to add it as a system message before the next
+model call (at most `after_tool_round_max_nudges` times a run, default 1), or
+`None` to carry on. System messages are not saved to the session.
+
+```python
+from continuum.agent.execution.tool_round import ToolRound
+
+def dead_end(r: ToolRound) -> str | None:
+    if all(x.is_empty(["no_results_found"]) for x in r.history):
+        unused = {"vector_search", "sql_query"} - r.tools_used
+        if unused:
+            return f"Those lookups returned nothing. Call {', '.join(sorted(unused))} now."
+    return None
+
+AgentConfig(after_tool_round=dead_end)
+```
+
+`think`, Headroom retrieve and handoff calls are left out of a round, so the
+rule sees the same rounds in `run` and `run_stream`; a round made only of
+them does not call it.
+
+Like the hooks above, keep the rule lightweight. An async rule is awaited with
+no timeout, so a rule that hangs holds up the run; put your own
+`asyncio.wait_for` around slow work. Write the nudge yourself rather than
+pasting raw tool output into it: it goes in as a system message on every
+provider, and the direct Anthropic provider merges system messages into the
+top-level system prompt, so tool text there would carry system-level weight.
 
 ---
 
