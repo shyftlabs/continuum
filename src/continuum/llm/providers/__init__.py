@@ -70,22 +70,63 @@ _gateway_shadow_warned = False
 # it first, so the next asyncio.run() would fail with "Event loop is closed",
 # and a cached one would be shared by processes forked after it was built.
 _MAX_PROVIDERS_PER_LOOP = 32
-# Stores are kept only for loops that are running. A provider's pooled
-# connections hold its loop, so a loop that finished but was never closed
-# (new_event_loop() + run_until_complete() per request, without close()) would
-# otherwise never be freed, and each would keep a selector, a self-pipe and a
-# socket open. Dropping its store when another loop next asks for a provider
-# leaves it to the garbage collector after one request, as before reuse. A loop
-# run again later simply builds new providers. _MAX_LOOPS bounds the stores of
-# loops running at once (one per thread), least recently used dropped.
+# Stores are dropped once their loop can no longer use them. A provider's
+# pooled connections hold its loop, so a loop that finished but was never
+# closed (new_event_loop() + run_until_complete() per request, without close())
+# would otherwise never be freed, and each would keep a selector, a self-pipe
+# and a socket open. A store is dropped, by whichever thread asks next, when
+# its loop is closed or freed, or when the thread that last used it has ended.
+# A loop that is merely idle is dropped only by its own thread: when that
+# thread asks from another loop, the idle one is finished and goes to the
+# garbage collector after one request, as before reuse. Another thread never
+# drops it, since a thread that keeps its own loop and calls
+# run_until_complete() per request leaves it idle between requests. A loop run
+# again later simply builds new providers. _MAX_LOOPS bounds the stores kept at
+# once, least recently used dropped.
 _MAX_LOOPS = 64
-# id(loop) -> (weak reference to the loop, its providers by key). The weak
-# reference tells a live loop from a freed one whose id was reused.
-_loop_providers: OrderedDict[
-    int,
-    tuple[weakref.ref[asyncio.AbstractEventLoop], OrderedDict[tuple[Any, ...], BaseProvider]],
-] = OrderedDict()
+
+
+class _LoopStore:
+    """One event loop's providers, with a weak reference to the loop (to tell a
+    live loop from a freed one whose id was reused) and the thread that last
+    asked for a provider in it."""
+
+    __slots__ = ("loop", "providers", "thread")
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.loop = weakref.ref(loop)
+        self.providers: OrderedDict[tuple[Any, ...], BaseProvider] = OrderedDict()
+        self.thread = threading.current_thread()
+
+
+# id(loop) -> its store.
+_loop_providers: OrderedDict[int, _LoopStore] = OrderedDict()
 _providers_lock = threading.Lock()
+
+
+def _is_finished(store: _LoopStore, me: threading.Thread) -> bool:
+    loop = store.loop()
+    if loop is None or loop.is_closed():
+        return True
+    if loop.is_running():
+        return False
+    return store.thread is me or not store.thread.is_alive()
+
+
+def _store_for(loop: asyncio.AbstractEventLoop) -> _LoopStore:
+    """This loop's store, created if needed. Call with _providers_lock held."""
+    me = threading.current_thread()
+    for loop_id, other in list(_loop_providers.items()):
+        if other.loop() is not loop and _is_finished(other, me):
+            del _loop_providers[loop_id]
+    store = _loop_providers.get(id(loop))
+    if store is None or store.loop() is not loop:
+        store = _loop_providers[id(loop)] = _LoopStore(loop)
+    store.thread = me
+    _loop_providers.move_to_end(id(loop))
+    while len(_loop_providers) > _MAX_LOOPS:
+        _loop_providers.popitem(last=False)
+    return store
 
 
 def _reuse(cls: Callable[..., BaseProvider], **kwargs: Any) -> BaseProvider:
@@ -96,24 +137,19 @@ def _reuse(cls: Callable[..., BaseProvider], **kwargs: Any) -> BaseProvider:
         return cls(**kwargs)
     key = (cls, tuple(sorted(kwargs.items())))
     with _providers_lock:
-        # Drop the stores of loops that are not running: closed (asyncio.run
-        # per request, async_to_sync), freed, or finished and left unclosed.
-        for loop_id, (ref, _) in list(_loop_providers.items()):
-            old = ref()
-            if old is not loop and (old is None or not old.is_running()):
-                del _loop_providers[loop_id]
-        entry = _loop_providers.get(id(loop))
-        if entry is None or entry[0]() is not loop:
-            entry = _loop_providers[id(loop)] = (weakref.ref(loop), OrderedDict())
-        _loop_providers.move_to_end(id(loop))
-        while len(_loop_providers) > _MAX_LOOPS:
-            _loop_providers.popitem(last=False)
-        store = entry[1]
+        store = _store_for(loop).providers
         provider = store.get(key)
         if provider is not None:
             store.move_to_end(key)
             return provider
-        provider = store[key] = cls(**kwargs)
+    # Built outside the lock, so other threads' get_provider() does not wait
+    # on it. Only this loop's thread can add this loop's key, so no other
+    # thread builds the same one meanwhile.
+    provider = cls(**kwargs)
+    with _providers_lock:
+        store = _store_for(loop).providers
+        provider = store.setdefault(key, provider)
+        store.move_to_end(key)
         # Many distinct keys or bases would otherwise each keep a provider and
         # a socket for the life of the loop. Least recently used goes first.
         while len(store) > _MAX_PROVIDERS_PER_LOOP:

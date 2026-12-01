@@ -576,9 +576,14 @@ for prompt in big_batch:
 - **Built-in providers are reused within an event loop.** Inside a running
   loop, `get_provider()` returns the same OpenAI, Anthropic, Gemini or Smart
   Gateway provider for the same client settings, so calls keep their
-  connections. Calls outside a loop get a new provider each time. Providers
-  are kept only while their loop is running, so a loop that is finished and
-  never closed does not hold them. Consequences:
+  connections. Calls outside a loop get a new provider each time. A loop's
+  providers are dropped when the loop is closed, when its thread asks for a
+  provider from another loop (so a loop that is finished and never closed
+  does not hold them), or when that thread has ended. A thread that keeps its
+  own loop and calls `run_until_complete()` per request keeps its providers
+  between requests. Providers are built outside the internal lock, so one
+  thread building a provider does not hold up `get_provider()` in others.
+  Consequences:
   - Everything read when a provider is built stays fixed in it until the
     provider is dropped or `clear_provider_cache()` is called: a key read from
     the environment, `CONTINUUM_TIMING_LOG`, the proxy variables

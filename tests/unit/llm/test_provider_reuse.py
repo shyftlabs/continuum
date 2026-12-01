@@ -13,6 +13,10 @@ Covers:
 - stores of finished but unclosed loops are dropped too (new_event_loop() +
   run_until_complete() per request without close() must not run out of files)
 - a loop running in another thread keeps its providers; stores are capped
+- an idle loop of another thread keeps its providers (two threads with a loop
+  each, run_until_complete per request: two connections, no hang); an idle
+  loop whose thread has ended is dropped
+- building a provider does not hold up get_provider() in other threads
 - each loop keeps at most _MAX_PROVIDERS_PER_LOOP, least recently used dropped
 - a forked child starts with no providers and a fresh lock
 - a different key, model routing argument or retry count -> a different provider
@@ -29,6 +33,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
@@ -173,6 +178,138 @@ async def test_a_loop_running_in_another_thread_keeps_its_providers(background_l
     assert mine is not first
 
 
+class _LoopThread:
+    """A thread that keeps its own loop and runs one call at a time in it with
+    run_until_complete(), leaving the loop idle between calls."""
+
+    def __init__(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.pool = ThreadPoolExecutor(1)
+        self.loop = self.pool.submit(asyncio.new_event_loop).result()
+
+    def run(self, fn):
+        async def call():
+            return fn()
+
+        return self.pool.submit(self.loop.run_until_complete, call()).result(5)
+
+    def close(self):
+        self.pool.submit(self.loop.close).result(5)
+        self.pool.shutdown()
+
+
+def test_an_idle_loop_of_another_thread_keeps_its_providers():
+    # Reported in review: any thread dropped every loop that was not running at
+    # that instant, so two threads with a loop each purged each other's.
+    other = _LoopThread()
+    mine = asyncio.new_event_loop()
+    try:
+        first = other.run(lambda: providers._reuse(_HoldsLoop))
+        mine.run_until_complete(_async(lambda: providers._reuse(_HoldsLoop)))
+        assert other.run(lambda: providers._reuse(_HoldsLoop)) is first
+    finally:
+        other.close()
+        mine.close()
+
+
+def test_an_idle_loop_of_an_ended_thread_is_dropped():
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(
+        target=loop.run_until_complete, args=(_async(lambda: providers._reuse(_HoldsLoop)),)
+    )
+    thread.start()
+    thread.join(5)
+    try:
+        asyncio.run(_async(lambda: providers._reuse(_HoldsLoop)))
+        assert id(loop) not in providers._loop_providers
+    finally:
+        loop.close()
+
+
+async def _async(fn):
+    return fn()
+
+
+def test_building_a_provider_does_not_hold_up_other_threads():
+    # Reported in review: _providers_lock was held while a provider was built.
+    building, release = threading.Event(), threading.Event()
+
+    class _Slow:
+        def __init__(self):
+            building.set()
+            release.wait(5)
+
+    other = _LoopThread()
+    try:
+        slow = other.pool.submit(
+            other.loop.run_until_complete, _async(lambda: providers._reuse(_Slow))
+        )
+        assert building.wait(5)
+        started = time.monotonic()
+        asyncio.run(_async(lambda: providers._reuse(_HoldsLoop)))
+        waited = time.monotonic() - started
+        release.set()
+        slow.result(5)
+        assert waited < 1, f"waited {waited:.1f} s for another thread's provider"
+    finally:
+        release.set()
+        other.close()
+
+
+class _CountingServer(ThreadingHTTPServer):
+    daemon_threads = True
+    connections = 0
+
+    def process_request(self, request, client_address):
+        self.connections += 1
+        super().process_request(request, client_address)
+
+
+def test_two_threads_with_a_loop_each_reuse_their_connections():
+    # Tom's scenario end to end: two threads each keep a loop and call
+    # run_until_complete() per request. Before, they purged each other's
+    # providers: 970 requests used 343 connections and the run then hung.
+    server = _CountingServer(("127.0.0.1", 0), _ChatHandler)
+    server.connections = 0
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}/v1"
+    config = LLMConfig(model="gpt-4o-mini", api_base=base, max_retries=0)
+    messages = [{"role": "user", "content": "hi"}]
+    requests = 300
+    done, errors = [0, 0], []
+
+    async def call():
+        return (await get_provider(config).acomplete(messages, config)).content
+
+    def worker(i):
+        loop = asyncio.new_event_loop()
+        try:
+            for _ in range(requests):
+                assert loop.run_until_complete(asyncio.wait_for(call(), 10)) == "ok"
+                done[i] += 1
+                time.sleep(0.001)  # the request's own work, outside the loop
+        except BaseException as exc:  # reported below
+            errors.append(repr(exc))
+        finally:
+            loop.close()
+
+    try:
+        with _settings():
+            threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in (0, 1)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(60)
+        assert not any(t.is_alive() for t in threads), f"hung after {done} requests"
+        assert not errors, errors
+        assert done == [requests, requests]
+        assert server.connections <= 2, f"{server.connections} connections for {sum(done)}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 async def test_stores_are_capped_to_the_most_recently_used_loops(background_loop, monkeypatch):
     monkeypatch.setattr(providers, "_MAX_LOOPS", 1)
     first = _in(background_loop, lambda: providers._reuse(_HoldsLoop))
@@ -241,7 +378,7 @@ async def test_each_loop_keeps_only_the_most_recently_used_providers():
             get_provider(LLMConfig(model="gpt-4o-mini", api_key=f"sk-{i}"))
             # Keep the first one recently used, so the second is the oldest.
             assert get_provider(LLMConfig(model="gpt-4o-mini", api_key="sk-0")) is first
-        store = providers._loop_providers[id(asyncio.get_running_loop())][1]
+        store = providers._loop_providers[id(asyncio.get_running_loop())].providers
         assert len(store) == cap
         assert get_provider(LLMConfig(model="gpt-4o-mini", api_key="sk-0")) is first
         assert get_provider(LLMConfig(model="gpt-4o-mini", api_key="sk-1")) is not second
