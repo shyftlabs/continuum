@@ -121,6 +121,11 @@ class LLMConfig(BaseModel):
             # predate the field. Missing => None => the SDK call is unchanged.
             extra_body=getattr(agent, "extra_body", None),
         )
+        # The agent's own setting, if it has one; otherwise the field's default
+        # (LLM_STREAM_INCLUDE_USAGE) stays.
+        stream_include_usage = getattr(agent, "stream_include_usage", None)
+        if isinstance(stream_include_usage, bool):
+            config.stream_include_usage = stream_include_usage
 
         if agent.enable_json_mode:
             response_format = cls._legacy_json_response_format(agent)

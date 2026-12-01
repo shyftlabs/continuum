@@ -254,7 +254,7 @@ class TestProviderStreamUsage:
             ]
         assert ["stream_options" in c.kwargs for c in create.await_args_list] == [True, False]
         assert OpenAIProvider._unsupported_params == {}
-        assert OpenAIProvider._stream_options_rejected == set()
+        assert OpenAIProvider._stream_options_rejected == {}
 
     async def test_unrelated_422_whose_echoed_input_quotes_stream_options_is_not_remembered(self):
         # A 422 for another field echoes the whole request under "input", here
@@ -483,7 +483,7 @@ class TestRound3:
                 )
             ]
         assert create.await_count == 1
-        assert OpenAIProvider._stream_options_rejected == set()
+        assert OpenAIProvider._stream_options_rejected == {}
 
     @pytest.mark.parametrize(
         "message",
@@ -519,7 +519,7 @@ class TestRound3:
             ]
         # Retried once without the field; that fails too, so nothing is remembered.
         assert create.await_count == 2
-        assert OpenAIProvider._stream_options_rejected == set()
+        assert OpenAIProvider._stream_options_rejected == {}
 
     @pytest.mark.parametrize(
         "message",
@@ -782,7 +782,7 @@ class TestRound6:
         with pytest.raises(Exception):
             await _consume(provider, sync, content=prompt)
         assert ["stream_options" in c for c in calls] == [True, False]
-        assert OpenAIProvider._stream_options_rejected == set()
+        assert OpenAIProvider._stream_options_rejected == {}
 
         healthy["on"] = True
         chunks = await _consume(provider, sync)
@@ -802,7 +802,7 @@ class TestRound6:
             await _consume(provider, sync)
         err = info.value
         assert err is second or err.__cause__ is second
-        assert OpenAIProvider._stream_options_rejected == set()
+        assert OpenAIProvider._stream_options_rejected == {}
 
     @pytest.mark.parametrize("sync", [False, True], ids=["astream", "stream"])
     @pytest.mark.parametrize(
@@ -838,7 +838,7 @@ class TestRound6:
         with pytest.raises(Exception):
             await _consume(provider, sync)
         assert len(calls) == 1
-        assert OpenAIProvider._stream_options_rejected == set()
+        assert OpenAIProvider._stream_options_rejected == {}
 
     @pytest.mark.parametrize("sync", [False, True], ids=["astream", "stream"])
     async def test_coded_rejection_of_another_param_keeps_stream_options(self, sync):
@@ -855,7 +855,7 @@ class TestRound6:
         await _consume(provider, sync)
         assert ["stream_options" in c for c in calls] == [True, True]
         assert "temperature" not in calls[-1]
-        assert OpenAIProvider._stream_options_rejected == set()
+        assert OpenAIProvider._stream_options_rejected == {}
 
 
 # ---------------------------------------------------------------------------
@@ -1020,3 +1020,208 @@ async def test_every_run_end_carries_usage():
     events = [e async for e in runner.run_stream(_agent(), "hi")]
     [run_end] = [e for e in events if e.type == EventType.RUN_END]
     assert run_end.data["usage"] == TokenUsage().to_dict()
+
+
+# ---------------------------------------------------------------------------
+# Round 7: mid-stream rejections, the agent-level opt-out, memo expiry
+# ---------------------------------------------------------------------------
+
+
+def _sse(*events: dict) -> bytes:
+    import json
+
+    return b"".join(f"data: {json.dumps(e)}\n\n".encode() for e in events) + b"data: [DONE]\n\n"
+
+
+def _content_event(text: str) -> dict:
+    return {
+        "id": "c1",
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": "shim-model",
+        "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}],
+    }
+
+
+_STOP_EVENT = {
+    "id": "c1",
+    "object": "chat.completion.chunk",
+    "created": 0,
+    "model": "shim-model",
+    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+}
+
+
+def _sse_provider(sync, handler):
+    """A provider whose real OpenAI SDK client talks to `handler(body) -> bytes` over SSE.
+
+    The SDK's own stream reader turns an ``{"error": ...}`` event into
+    ``openai.APIError``, so these tests use the real mid-stream error path.
+    Returns (provider, request bodies).
+    """
+    import json
+
+    bodies: list[dict] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        bodies.append(body)
+        return httpx.Response(
+            200, content=handler(body), headers={"content-type": "text/event-stream"}
+        )
+
+    provider = OpenAIProvider(api_key="test-key")
+    transport = httpx.MockTransport(respond)
+    if sync:
+        provider._client = openai.OpenAI(
+            api_key="k", max_retries=0, http_client=httpx.Client(transport=transport)
+        )
+    else:
+        provider._async_client = openai.AsyncOpenAI(
+            api_key="k", max_retries=0, http_client=httpx.AsyncClient(transport=transport)
+        )
+    return provider, bodies
+
+
+async def _consume_cfg(provider, sync, cfg):
+    msgs = [{"role": "user", "content": "hi"}]
+    if sync:
+        return list(provider.stream(msgs, cfg))
+    return [c async for c in provider.astream(msgs, cfg)]
+
+
+class TestMidStreamRejection:
+    """A 200 then an SSE error event: one retry without stream_options, only
+    before the first chunk is yielded."""
+
+    @pytest.mark.parametrize("sync", [False, True], ids=["astream", "stream"])
+    async def test_error_event_before_first_chunk_is_retried_and_remembered(self, sync):
+        def handler(body):
+            if "stream_options" in body:
+                return _sse({"error": {"message": "Unknown parameter: 'stream_options'."}})
+            return _sse(_content_event("hello"), _STOP_EVENT)
+
+        provider, bodies = _sse_provider(sync, handler)
+        chunks = await _consume(provider, sync)
+
+        assert [c.content for c in chunks if c.content] == ["hello"]
+        assert ["stream_options" in b for b in bodies] == [True, False]
+        assert provider._skips_stream_options("shim-model")
+
+        # The next call goes straight to the stream without the field.
+        await _consume(provider, sync)
+        assert ["stream_options" in b for b in bodies] == [True, False, False]
+
+    @pytest.mark.parametrize("sync", [False, True], ids=["astream", "stream"])
+    async def test_error_event_after_a_chunk_is_raised_not_retried(self, sync):
+        def handler(body):
+            return _sse(
+                _content_event("partial"),
+                {"error": {"message": "Unknown parameter: 'stream_options'."}},
+            )
+
+        provider, bodies = _sse_provider(sync, handler)
+        seen: list[str] = []
+        msgs = [{"role": "user", "content": "hi"}]
+        with pytest.raises(Exception, match="stream_options"):
+            if sync:
+                for c in provider.stream(msgs, LLMConfig(model="shim-model")):
+                    seen.append(c.content)
+            else:
+                async for c in provider.astream(msgs, LLMConfig(model="shim-model")):
+                    seen.append(c.content)
+
+        assert seen == ["partial"]  # never repeated
+        assert len(bodies) == 1
+        assert OpenAIProvider._stream_options_rejected == {}
+
+    @pytest.mark.parametrize("sync", [False, True], ids=["astream", "stream"])
+    async def test_error_event_not_naming_the_field_is_retried_but_not_remembered(self, sync):
+        calls = {"n": 0}
+
+        def handler(body):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return _sse({"error": {"message": "The server is overloaded."}})
+            return _sse(_content_event("hello"), _STOP_EVENT)
+
+        provider, bodies = _sse_provider(sync, handler)
+        chunks = await _consume(provider, sync)
+
+        assert [c.content for c in chunks if c.content] == ["hello"]
+        assert len(bodies) == 2
+        assert OpenAIProvider._stream_options_rejected == {}
+
+    @pytest.mark.parametrize("sync", [False, True], ids=["astream", "stream"])
+    async def test_error_event_without_stream_options_sent_is_not_retried(self, sync):
+        def handler(body):
+            return _sse({"error": {"message": "The server is overloaded."}})
+
+        provider, bodies = _sse_provider(sync, handler)
+        with pytest.raises(Exception, match="overloaded"):
+            await _consume_cfg(provider, sync, LLMConfig(model="m", stream_include_usage=False))
+        assert len(bodies) == 1
+
+    @pytest.mark.parametrize("sync", [False, True], ids=["astream", "stream"])
+    async def test_error_event_on_the_retry_too_is_raised(self, sync):
+        def handler(body):
+            return _sse({"error": {"message": "Unknown parameter: 'stream_options'."}})
+
+        provider, bodies = _sse_provider(sync, handler)
+        with pytest.raises(Exception, match="stream_options"):
+            await _consume(provider, sync)
+        assert len(bodies) == 2
+        assert OpenAIProvider._stream_options_rejected == {}
+
+
+class TestStreamOptionsMemoExpiry:
+    @pytest.mark.parametrize("sync", [False, True], ids=["astream", "stream"])
+    async def test_expired_rejection_sends_the_field_again(self, sync):
+        import time
+
+        from continuum.llm.providers import openai_provider
+
+        def handler(body):
+            return _sse(_content_event("hello"), _STOP_EVENT)
+
+        provider, bodies = _sse_provider(sync, handler)
+        key = provider._server_key("shim-model")
+
+        OpenAIProvider._stream_options_rejected[key] = time.monotonic()
+        await _consume(provider, sync)
+        assert "stream_options" not in bodies[-1]  # recent: still skipped
+
+        OpenAIProvider._stream_options_rejected[key] = (
+            time.monotonic() - openai_provider._STREAM_OPTIONS_MEMO_SECONDS - 1
+        )
+        await _consume(provider, sync)
+        assert bodies[-1]["stream_options"] == {"include_usage": True}
+        assert key not in OpenAIProvider._stream_options_rejected
+
+
+class TestAgentStreamIncludeUsage:
+    def test_from_agent_config_carries_the_agent_setting(self):
+        agent = _agent()
+        agent.stream_include_usage = False
+        assert LLMConfig.from_agent_config(agent).stream_include_usage is False
+        assert agent.clone().stream_include_usage is False
+
+    @pytest.mark.parametrize("default", [True, False])
+    def test_unset_follows_the_setting(self, monkeypatch, default):
+        from continuum.config import settings
+
+        monkeypatch.setattr(settings, "llm_stream_include_usage", default)
+        assert LLMConfig.from_agent_config(_agent()).stream_include_usage is default
+
+    async def test_run_stream_passes_it_to_the_provider_call(self):
+        seen: list[bool] = []
+
+        async def chat_stream(*args, config, **kwargs):
+            seen.append(config.stream_include_usage)
+            yield StreamChunk(content="Hello", model="m")
+            yield StreamChunk(finish_reason="stop", is_finished=True)
+
+        agent = _agent()
+        agent.stream_include_usage = False
+        _ = [e async for e in _runner(chat_stream).run_stream(agent, "hi")]
+        assert seen == [False]

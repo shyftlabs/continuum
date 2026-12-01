@@ -7,6 +7,7 @@ the o-series reasoning models, and Azure OpenAI.
 
 from __future__ import annotations
 
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from copy import deepcopy
 from typing import Any, ClassVar
@@ -70,6 +71,11 @@ _UNSUPPORTED_PARAM_CODES = frozenset({"unsupported_parameter", "unsupported_valu
 # Sent by Continuum on every stream to ask for the usage chunk, so a server that
 # rejects it in any shape must not break streaming.
 _STREAM_OPTIONS = "stream_options"
+
+# How long a server and model that rejected stream_options are streamed without
+# it before the field is tried again, so a server that later gains support gets
+# its usage back without a restart.
+_STREAM_OPTIONS_MEMO_SECONDS = 3600.0
 
 # Upper bound on adaptation retries for one call. Each 400 names a single
 # parameter, so an unrecognised reasoning model needs one round trip per
@@ -140,7 +146,9 @@ class OpenAIProvider(BaseProvider):
     # apart from _unsupported_params and keyed by server too: whether the field
     # is accepted is a property of the server, so one strict proxy must not turn
     # usage off for the same model name on every other backend.
-    _stream_options_rejected: set[tuple[str, str]] = set()
+    # Value: time.monotonic() when the rejection was remembered; an entry older
+    # than _STREAM_OPTIONS_MEMO_SECONDS is dropped and the field is sent again.
+    _stream_options_rejected: dict[tuple[str, str], float] = {}
 
     def __init__(
         self,
@@ -432,12 +440,63 @@ class OpenAIProvider(BaseProvider):
         """After a successful call, remember a ``stream_options`` that had to be dropped."""
         if sent_stream_options and _STREAM_OPTIONS not in kwargs:
             model = kwargs.get("model", "")
-            self._stream_options_rejected.add(self._server_key(model))
-            logger.warning(
-                "Server rejected 'stream_options' for model '%s'; streaming without "
-                "token usage for this server and model for the rest of this process.",
-                model,
-            )
+            self._remember_stream_options_skip(model)
+
+    def _remember_stream_options_skip(self, model: str) -> None:
+        """Stream to this server and model without ``stream_options`` for a while."""
+        self._stream_options_rejected[self._server_key(model)] = time.monotonic()
+        logger.warning(
+            "Server rejected 'stream_options' for model '%s'; streaming without token "
+            "usage for this server and model for the next %d seconds.",
+            model,
+            int(_STREAM_OPTIONS_MEMO_SECONDS),
+        )
+
+    def _skips_stream_options(self, model: str) -> bool:
+        """True if this server and model rejected ``stream_options`` recently."""
+        key = self._server_key(model)
+        remembered_at = self._stream_options_rejected.get(key)
+        if remembered_at is None:
+            return False
+        if time.monotonic() - remembered_at >= _STREAM_OPTIONS_MEMO_SECONDS:
+            self._stream_options_rejected.pop(key, None)
+            return False
+        return True
+
+    def _retry_mid_stream(self, kwargs: dict[str, Any], e: Exception) -> bool:
+        """Drop ``stream_options`` after an error event in an opened stream.
+
+        Some servers accept the request (200) and reject the field in an SSE
+        error event, which the SDK raises as a bare ``openai.APIError`` while the
+        stream is read. The caller only asks before it has yielded a chunk, so a
+        retry cannot emit anything twice. One retry: the field is gone after it.
+        """
+        if _STREAM_OPTIONS not in kwargs or not isinstance(e, openai.APIError):
+            return False
+        if isinstance(
+            e, (openai.APIStatusError, openai.APIConnectionError, openai.APIResponseValidationError)
+        ):
+            return False
+        kwargs.pop(_STREAM_OPTIONS)
+        logger.info(
+            "Stream for model '%s' failed before its first chunk (%s); retrying once "
+            "without 'stream_options'.",
+            kwargs.get("model", ""),
+            e,
+        )
+        return True
+
+    def _remember_mid_stream_rejection(self, kwargs: dict[str, Any], e: Exception) -> None:
+        """After a retried stream completes, remember the skip if the error named the field.
+
+        An error event carries no status code, so unlike a stream-open rejection a
+        transient failure (overload, a moderation stop) looks the same. Only an
+        event that names ``stream_options`` or ``include_usage`` is remembered;
+        any other one just cost this call one retry.
+        """
+        text = f"{getattr(e, 'body', '')} {getattr(e, 'message', '')}"
+        if _STREAM_OPTIONS in text or "include_usage" in text:
+            self._remember_stream_options_skip(kwargs.get("model", ""))
 
     def _adapt_after_rejection(self, kwargs: dict[str, Any], e: Exception) -> bool:
         """Drop (or rename) the parameter a 400 rejected and remember the model.
@@ -619,46 +678,55 @@ class OpenAIProvider(BaseProvider):
     ) -> Iterator[StreamChunk]:
         kwargs = self._build_kwargs(config, tools, tool_choice)
         kwargs["stream"] = True
-        # Ask for the usage chunk OpenAI-compatible servers send last. If the
-        # stream fails to open with it, _call_adapting retries once without it and
-        # remembers that only if the retry opens; config.stream_include_usage=False
-        # never sends it.
-        if (
-            config.stream_include_usage
-            and self._server_key(kwargs["model"]) not in self._stream_options_rejected
-        ):
+        # Ask for the usage chunk OpenAI-compatible servers send last; see
+        # _call_adapting and _retry_mid_stream for servers that reject it.
+        if config.stream_include_usage and not self._skips_stream_options(kwargs["model"]):
             kwargs["stream_options"] = {"include_usage": True}
         try:
-            # Only the stream *open* is retried — nothing has been yielded yet,
-            # so a retry here cannot emit a chunk twice.
-            response = self._call_adapting(
-                lambda: self._client.chat.completions.create(messages=messages, **kwargs), kwargs
-            )
-            tc_acc: dict[int, dict[str, str]] = {}
-            finish_reason: str | None = None
-            emitted_content = False
-            usage: Usage | None = None
-            stream_model: str | None = None  # a tool-call-only turn has no content chunk
-            for chunk in response:
-                stream_model = chunk.model or stream_model
-                if getattr(chunk, "usage", None):
-                    usage = _stream_usage(chunk.usage)
-                choice = chunk.choices[0] if chunk.choices else None
-                delta = choice.delta if choice else None
-                if choice and choice.finish_reason:
-                    finish_reason = choice.finish_reason
-                if delta and delta.tool_calls:
-                    for raw_tc in delta.tool_calls:
-                        self._accumulate_tool_call(tc_acc, raw_tc)
-                if delta and delta.content:
-                    emitted_content = True
-                    yield StreamChunk(
-                        id=chunk.id,
-                        model=chunk.model,
-                        content=delta.content,
-                        role=delta.role,
-                        is_finished=False,
-                    )
+            # Only the stream *open* is retried by _call_adapting — nothing has been
+            # yielded yet, so a retry there cannot emit a chunk twice. An error event
+            # read before the first chunk is yielded gets one retry without
+            # stream_options (_retry_mid_stream); after that, errors surface.
+            mid_stream_error: Exception | None = None
+            while True:
+                response = self._call_adapting(
+                    lambda: self._client.chat.completions.create(messages=messages, **kwargs),
+                    kwargs,
+                )
+                tc_acc: dict[int, dict[str, str]] = {}
+                finish_reason: str | None = None
+                emitted_content = False
+                usage: Usage | None = None
+                stream_model: str | None = None  # a tool-call-only turn has no content chunk
+                try:
+                    for chunk in response:
+                        stream_model = chunk.model or stream_model
+                        if getattr(chunk, "usage", None):
+                            usage = _stream_usage(chunk.usage)
+                        choice = chunk.choices[0] if chunk.choices else None
+                        delta = choice.delta if choice else None
+                        if choice and choice.finish_reason:
+                            finish_reason = choice.finish_reason
+                        if delta and delta.tool_calls:
+                            for raw_tc in delta.tool_calls:
+                                self._accumulate_tool_call(tc_acc, raw_tc)
+                        if delta and delta.content:
+                            emitted_content = True
+                            yield StreamChunk(
+                                id=chunk.id,
+                                model=chunk.model,
+                                content=delta.content,
+                                role=delta.role,
+                                is_finished=False,
+                            )
+                except Exception as e:
+                    if emitted_content or not self._retry_mid_stream(kwargs, e):
+                        raise
+                    mid_stream_error = e
+                    continue
+                break
+            if mid_stream_error is not None:
+                self._remember_mid_stream_rejection(kwargs, mid_stream_error)
             if tc_acc:
                 yield StreamChunk(
                     model=stream_model,
@@ -688,46 +756,52 @@ class OpenAIProvider(BaseProvider):
     ) -> AsyncIterator[StreamChunk]:
         kwargs = self._build_kwargs(config, tools, tool_choice)
         kwargs["stream"] = True
-        # Ask for the usage chunk OpenAI-compatible servers send last. If the
-        # stream fails to open with it, _call_adapting retries once without it and
-        # remembers that only if the retry opens; config.stream_include_usage=False
-        # never sends it.
-        if (
-            config.stream_include_usage
-            and self._server_key(kwargs["model"]) not in self._stream_options_rejected
-        ):
+        # Ask for the usage chunk OpenAI-compatible servers send last; see
+        # _call_adapting and _retry_mid_stream for servers that reject it.
+        if config.stream_include_usage and not self._skips_stream_options(kwargs["model"]):
             kwargs["stream_options"] = {"include_usage": True}
         try:
-            # Only the stream *open* is retried — see the sync `stream` above.
-            response = await self._acall_adapting(
-                lambda: self._async_client.chat.completions.create(messages=messages, **kwargs),
-                kwargs,
-            )
-            tc_acc: dict[int, dict[str, str]] = {}
-            finish_reason: str | None = None
-            emitted_content = False
-            usage: Usage | None = None
-            stream_model: str | None = None  # a tool-call-only turn has no content chunk
-            async for chunk in response:
-                stream_model = chunk.model or stream_model
-                if getattr(chunk, "usage", None):
-                    usage = _stream_usage(chunk.usage)
-                choice = chunk.choices[0] if chunk.choices else None
-                delta = choice.delta if choice else None
-                if choice and choice.finish_reason:
-                    finish_reason = choice.finish_reason
-                if delta and delta.tool_calls:
-                    for raw_tc in delta.tool_calls:
-                        self._accumulate_tool_call(tc_acc, raw_tc)
-                if delta and delta.content:
-                    emitted_content = True
-                    yield StreamChunk(
-                        id=chunk.id,
-                        model=chunk.model,
-                        content=delta.content,
-                        role=delta.role,
-                        is_finished=False,
-                    )
+            # Retries as in the sync `stream` above.
+            mid_stream_error: Exception | None = None
+            while True:
+                response = await self._acall_adapting(
+                    lambda: self._async_client.chat.completions.create(messages=messages, **kwargs),
+                    kwargs,
+                )
+                tc_acc: dict[int, dict[str, str]] = {}
+                finish_reason: str | None = None
+                emitted_content = False
+                usage: Usage | None = None
+                stream_model: str | None = None  # a tool-call-only turn has no content chunk
+                try:
+                    async for chunk in response:
+                        stream_model = chunk.model or stream_model
+                        if getattr(chunk, "usage", None):
+                            usage = _stream_usage(chunk.usage)
+                        choice = chunk.choices[0] if chunk.choices else None
+                        delta = choice.delta if choice else None
+                        if choice and choice.finish_reason:
+                            finish_reason = choice.finish_reason
+                        if delta and delta.tool_calls:
+                            for raw_tc in delta.tool_calls:
+                                self._accumulate_tool_call(tc_acc, raw_tc)
+                        if delta and delta.content:
+                            emitted_content = True
+                            yield StreamChunk(
+                                id=chunk.id,
+                                model=chunk.model,
+                                content=delta.content,
+                                role=delta.role,
+                                is_finished=False,
+                            )
+                except Exception as e:
+                    if emitted_content or not self._retry_mid_stream(kwargs, e):
+                        raise
+                    mid_stream_error = e
+                    continue
+                break
+            if mid_stream_error is not None:
+                self._remember_mid_stream_rejection(kwargs, mid_stream_error)
             if tc_acc:
                 yield StreamChunk(
                     model=stream_model,
