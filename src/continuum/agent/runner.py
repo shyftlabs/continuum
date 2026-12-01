@@ -411,127 +411,135 @@ class AgentRunner:
         run_state.owns_trace = await self._lifecycle.start_trace(
             agent, context, run_state, input_preview
         )
-
-        # Caller is responsible for creating the session before calling runner.run().
-        # The runner loads/saves but never creates a session. When a session_id is
-        # passed, preflight it once here: if it doesn't exist, the caller forgot to
-        # call get_or_create_session — surface that loudly instead of silently
-        # losing history/memory downstream. Stateless runs (session_id=None) skip
-        # this entirely, so this never fires on an intentionally sessionless agent.
-        tool_context_state = None
-        session_metadata = None
-        if context.session_id and self.session_client:
-            from continuum.session.exceptions import (
-                SessionError,
-                SessionNotCreatedError,
-            )
-
-            try:
-                session_metadata = await self.session_client.get_session_metadata(
-                    context.session_id
+        # From here the run's trace is in the task's context. If anything below
+        # raises (strict session check, an on_start hook, message preparation),
+        # take it out again; otherwise the next run in the task joins it.
+        try:
+            # Caller is responsible for creating the session before calling runner.run().
+            # The runner loads/saves but never creates a session. When a session_id is
+            # passed, preflight it once here: if it doesn't exist, the caller forgot to
+            # call get_or_create_session — surface that loudly instead of silently
+            # losing history/memory downstream. Stateless runs (session_id=None) skip
+            # this entirely, so this never fires on an intentionally sessionless agent.
+            tool_context_state = None
+            session_metadata = None
+            if context.session_id and self.session_client:
+                from continuum.session.exceptions import (
+                    SessionError,
+                    SessionNotCreatedError,
                 )
-            except SessionError as e:
-                # A real session-store failure (e.g. Redis down) — NOT a
-                # "forgot to create" case. Skip the preflight quietly; the load
-                # path below surfaces the outage on its own.
-                logger.debug("Session preflight skipped (store error): %s", e)
-                session_metadata = None
-            else:
-                # In degrade mode a Redis outage makes get_session_metadata return
-                # None (empty in-memory fallback) even for a session that DOES
-                # exist in Redis. That's an outage, not a "forgot to create" — do
-                # not warn/raise for it; the load path surfaces the outage itself.
-                persistence_degraded = bool(
-                    getattr(self.session_client, "persistence_degraded", False)
-                )
-                if session_metadata is None and persistence_degraded:
-                    logger.debug(
-                        "Session preflight inconclusive: persistence degraded, cannot confirm session %r exists.",
-                        log_id(context.session_id),
+
+                try:
+                    session_metadata = await self.session_client.get_session_metadata(
+                        context.session_id
                     )
-                elif session_metadata is None:
-                    # Resolve strict mode: per-call require_session wins; else the
-                    # session config's strict_sessions flag.
-                    strict = require_session
-                    if strict is None:
-                        strict = bool(getattr(self.session_client.config, "strict_sessions", False))
-                    msg = (
-                        f"session_id={context.session_id!r} was passed to run() but no such "
-                        f"session exists in the session store. The runner does not create "
-                        f"sessions — history and long-term memory for this run will NOT be "
-                        f"persisted. Create it first and pass the returned id:\n"
-                        f"    sid = await runner.session_client.get_or_create_session("
-                        f"user_id=..., conversation_id=...)\n"
-                        f"    await runner.run(agent, msg, session_id=sid, user_id=...)"
-                    )
-                    if strict:
-                        raise SessionNotCreatedError(msg, session_id=context.session_id)
-                    logger.warning(msg)
+                except SessionError as e:
+                    # A real session-store failure (e.g. Redis down) — NOT a
+                    # "forgot to create" case. Skip the preflight quietly; the load
+                    # path below surfaces the outage on its own.
+                    logger.debug("Session preflight skipped (store error): %s", e)
+                    session_metadata = None
                 else:
-                    # Session exists: check the write/search user_id alignment.
-                    # Memory WRITES scope by the session's user_id; memory SEARCHES
-                    # scope by the run's context.user_id. If they differ, stored
-                    # facts won't be retrievable — a silent, confusing mismatch.
-                    if (
-                        session_metadata.user_id
-                        and context.user_id
-                        and session_metadata.user_id != context.user_id
-                    ):
-                        logger.warning(
-                            "user_id mismatch: session %r was created with user_id=%r but run() received user_id=%r. Long-term memory is WRITTEN under the session's user_id but SEARCHED under run()'s — stored facts won't be found. Pass the same user_id to run() as the session was created with.",
+                    # In degrade mode a Redis outage makes get_session_metadata return
+                    # None (empty in-memory fallback) even for a session that DOES
+                    # exist in Redis. That's an outage, not a "forgot to create" — do
+                    # not warn/raise for it; the load path surfaces the outage itself.
+                    persistence_degraded = bool(
+                        getattr(self.session_client, "persistence_degraded", False)
+                    )
+                    if session_metadata is None and persistence_degraded:
+                        logger.debug(
+                            "Session preflight inconclusive: persistence degraded, cannot confirm session %r exists.",
                             log_id(context.session_id),
-                            log_id(session_metadata.user_id),
-                            log_id(context.user_id),
                         )
-
-            tool_context_state = await self._session_service.load_tool_context_state(
-                session_id=context.session_id,
-                trace_id=context.trace_id,
-                session_metadata=session_metadata,
-            )
-
-            if not tool_context_state.is_empty():
-                all_namespaces = tool_context_state.get_all_namespaces()
-                for namespace in all_namespaces:
-                    mcp_session_id = tool_context_state.get(namespace, "session_id")
-                    if mcp_session_id:
-                        logger.info(
-                            "Loaded MCP session_id from tool context: %s (namespace=%s)",
-                            log_id(mcp_session_id),
-                            namespace,
+                    elif session_metadata is None:
+                        # Resolve strict mode: per-call require_session wins; else the
+                        # session config's strict_sessions flag.
+                        strict = require_session
+                        if strict is None:
+                            strict = bool(
+                                getattr(self.session_client.config, "strict_sessions", False)
+                            )
+                        msg = (
+                            f"session_id={context.session_id!r} was passed to run() but no such "
+                            f"session exists in the session store. The runner does not create "
+                            f"sessions — history and long-term memory for this run will NOT be "
+                            f"persisted. Create it first and pass the returned id:\n"
+                            f"    sid = await runner.session_client.get_or_create_session("
+                            f"user_id=..., conversation_id=...)\n"
+                            f"    await runner.run(agent, msg, session_id=sid, user_id=...)"
                         )
-                        break
+                        if strict:
+                            raise SessionNotCreatedError(msg, session_id=context.session_id)
+                        logger.warning(msg)
+                    else:
+                        # Session exists: check the write/search user_id alignment.
+                        # Memory WRITES scope by the session's user_id; memory SEARCHES
+                        # scope by the run's context.user_id. If they differ, stored
+                        # facts won't be retrievable — a silent, confusing mismatch.
+                        if (
+                            session_metadata.user_id
+                            and context.user_id
+                            and session_metadata.user_id != context.user_id
+                        ):
+                            logger.warning(
+                                "user_id mismatch: session %r was created with user_id=%r but run() received user_id=%r. Long-term memory is WRITTEN under the session's user_id but SEARCHED under run()'s — stored facts won't be found. Pass the same user_id to run() as the session was created with.",
+                                log_id(context.session_id),
+                                log_id(session_metadata.user_id),
+                                log_id(context.user_id),
+                            )
 
-            if agent.tool_executor and hasattr(agent.tool_executor, "context_state"):
-                agent.tool_executor.context_state = tool_context_state
-            if self._tool_executor and hasattr(self._tool_executor, "context_state"):
-                self._tool_executor.context_state = tool_context_state
+                tool_context_state = await self._session_service.load_tool_context_state(
+                    session_id=context.session_id,
+                    trace_id=context.trace_id,
+                    session_metadata=session_metadata,
+                )
 
-        # Synchronize artifact clearing to prevent races between concurrent runs
-        async with self._artifact_lock:
-            if agent.tool_executor and hasattr(agent.tool_executor, "clear_run_artifacts"):
-                agent.tool_executor.clear_run_artifacts(run_id=context.run_id)
-            if self._tool_executor and hasattr(self._tool_executor, "clear_run_artifacts"):
-                self._tool_executor.clear_run_artifacts(run_id=context.run_id)
+                if not tool_context_state.is_empty():
+                    all_namespaces = tool_context_state.get_all_namespaces()
+                    for namespace in all_namespaces:
+                        mcp_session_id = tool_context_state.get(namespace, "session_id")
+                        if mcp_session_id:
+                            logger.info(
+                                "Loaded MCP session_id from tool context: %s (namespace=%s)",
+                                log_id(mcp_session_id),
+                                namespace,
+                            )
+                            break
 
-        if agent.on_start:
-            agent.on_start(agent, {"context": context, "input": input})
+                if agent.tool_executor and hasattr(agent.tool_executor, "context_state"):
+                    agent.tool_executor.context_state = tool_context_state
+                if self._tool_executor and hasattr(self._tool_executor, "context_state"):
+                    self._tool_executor.context_state = tool_context_state
 
-        # Publish the policy context around message prep too: prepare_messages can
-        # trigger proactive context compression, which makes its own llm_client.chat()
-        # call for summarization. Without this, that call would run before run()'s
-        # ambient publish and bypass the model-routing gate.
-        from continuum.security.policy_context import use_active_policy
+            # Synchronize artifact clearing to prevent races between concurrent runs
+            async with self._artifact_lock:
+                if agent.tool_executor and hasattr(agent.tool_executor, "clear_run_artifacts"):
+                    agent.tool_executor.clear_run_artifacts(run_id=context.run_id)
+                if self._tool_executor and hasattr(self._tool_executor, "clear_run_artifacts"):
+                    self._tool_executor.clear_run_artifacts(run_id=context.run_id)
 
-        with use_active_policy(getattr(agent, "policy_store", None), agent.name, context):
-            messages, user_message_index = await self._message_builder.prepare_messages(
-                agent,
-                input,
-                context,
-                tool_context_state=tool_context_state,
-                tool_executor=agent.tool_executor or self._tool_executor,
-            )
-        run_state.messages = [message_to_dict(m) for m in messages]
+            if agent.on_start:
+                agent.on_start(agent, {"context": context, "input": input})
+
+            # Publish the policy context around message prep too: prepare_messages can
+            # trigger proactive context compression, which makes its own llm_client.chat()
+            # call for summarization. Without this, that call would run before run()'s
+            # ambient publish and bypass the model-routing gate.
+            from continuum.security.policy_context import use_active_policy
+
+            with use_active_policy(getattr(agent, "policy_store", None), agent.name, context):
+                messages, user_message_index = await self._message_builder.prepare_messages(
+                    agent,
+                    input,
+                    context,
+                    tool_context_state=tool_context_state,
+                    tool_executor=agent.tool_executor or self._tool_executor,
+                )
+            run_state.messages = [message_to_dict(m) for m in messages]
+        except BaseException:
+            self._close_abandoned_trace(context, run_state)
+            raise
 
         return PrepareRunResult(
             success=True,
@@ -668,6 +676,10 @@ class AgentRunner:
                     trace_id=context.trace_id,
                     original_error=e,
                 ) from e
+            finally:
+                # Cancelled (e.g. by asyncio.timeout) before end_trace/report_error.
+                if owns_trace and context.trace_id and get_current_trace_id() == context.trace_id:
+                    self._lifecycle.restore_caller_context(context)
 
     # =========================================================================
     # Run (non-streaming)
@@ -825,6 +837,7 @@ class AgentRunner:
             self._circuit_breaker.check()
         except CircuitBreakerOpen as e:
             logger.error("Circuit breaker open for agent '%s': %s", agent.name, e)
+            self._close_abandoned_trace(ctx, run_state)
             return AgentResponse(
                 content=f"Service temporarily unavailable: {e}",
                 agent_name=agent.name,
@@ -973,6 +986,9 @@ class AgentRunner:
                 original_error=e,
             ) from e
         finally:
+            # A run that skipped finalize/handle_error (cancelled, or a hook such
+            # as on_error raised) still closes its trace; a no-op otherwise.
+            self._close_abandoned_trace(ctx, run_state)
             # A cancelled run skips handle_error; drop its entries here (a no-op
             # once the finalizer or handle_error claimed them).
             gateway_routing.claim_run(ctx.run_id)
@@ -1267,12 +1283,16 @@ class AgentRunner:
     # =========================================================================
 
     def _close_abandoned_trace(self, ctx: RunContext, run_state: RunState) -> None:
-        """Close the trace of a stream the caller stopped early with ``aclose()``.
+        """Close the trace of a run that ended without finalize or handle_error.
 
-        Such a stream never reached finalize or handle_error, so its trace is
-        still the current one; without this the next run in the same task
-        joins it. A plain ``break`` without ``aclose()`` is not covered: asyncio
-        finalizes the generator later, in another task's copied context.
+        That is a stream the caller stopped early with ``aclose()``, a run
+        cancelled (e.g. by ``asyncio.timeout``), an open circuit breaker, a
+        missing strict session, or an ``on_start``/``on_error`` hook that
+        raised. Its trace is still the current one; without this the next run
+        in the same task joins it, and so does every run after that. A no-op
+        once the trace was closed. A plain ``break`` without ``aclose()`` is
+        not covered: asyncio finalizes the generator later, in another task's
+        copied context.
         """
         if run_state.owns_trace and ctx.trace_id and get_current_trace_id() == ctx.trace_id:
             self._lifecycle.restore_caller_context(ctx)

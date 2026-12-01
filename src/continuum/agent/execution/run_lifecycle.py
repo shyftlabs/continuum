@@ -37,11 +37,13 @@ class RunLifecycle:
     ) -> bool:
         """Create trace and set trace context for the run.
 
-        Returns True if this call CREATED a new trace (and therefore owns it —
-        the caller is responsible for tearing down the trace context when the
-        run ends). Returns False when it reused an existing parent trace, so a
-        nested run (e.g. a workflow step) does not clear the shared trace
-        mid-run. On failure, returns False (nothing to tear down).
+        Returns True if this call put the run's trace into an empty trace
+        context: it CREATED a new trace, or the caller passed ``trace_id=``
+        with no trace open around the run. The run then owns that context and
+        must restore the caller's when it ends. Returns False when it reused an
+        existing parent trace, so a nested run (e.g. a workflow step) does not
+        clear the shared trace mid-run. On failure, returns False (nothing to
+        tear down).
         """
         owns_trace = False
         try:
@@ -52,7 +54,13 @@ class RunLifecycle:
                 if trace_client:
                     context._langfuse_trace = trace_client
                 logger.debug("Using existing trace context: %s", existing_trace_id)
-            elif not context.trace_id:
+            elif context.trace_id:
+                # The caller named the trace (trace_id=) and none is open: the
+                # run sets it in the task's context, so it must also take it
+                # out again, or the next run's own trace_id= is ignored.
+                context.trace_context_snapshot = snapshot_trace_context()
+                owns_trace = True
+            else:
                 from continuum.observability import TracingManager
 
                 # Taken only here, where this run creates the trace: workflow

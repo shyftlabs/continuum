@@ -283,3 +283,170 @@ async def test_fork_does_not_own_the_callers_trace(monkeypatch):
     finally:
         clear_trace_context()
         trace_config.get_trace_store.cache_clear()
+
+
+# Exits that skip finalize/handle_error still close the run's trace: the real
+# run()/run_stream() path, with only the model loop stubbed. Without this a
+# leaked trace is sticky: the next run in the task joins it as a non-owner and
+# never closes it either.
+
+
+def _real_runner(session_client=None):
+    from continuum.agent.runner import AgentRunner
+
+    container = MagicMock(memory_client=None, session_client=None, tool_executor=None)
+    return AgentRunner(container=container, llm_client=MagicMock(), session_client=session_client)
+
+
+def _stub_loop(runner, *, gate=None):
+    async def fake_loop(agent, messages, context, run_state):
+        if gate is not None:
+            await gate.wait()
+        return AgentResponse(content="ok", agent_name=agent.name, status=ResponseStatus.SUCCESS)
+
+    runner._executor.execute_loop = fake_loop
+
+
+async def _assert_next_run_gets_its_own_trace(runner, leaked_trace_id):
+    _stub_loop(runner)
+    response = await runner.run(_agent(), "again")
+    assert response.trace_id and response.trace_id != leaked_trace_id
+    _assert_ambient_back()
+
+
+def _raise(*_args):
+    raise RuntimeError("hook failed")
+
+
+async def test_run_with_raising_on_start_closes_its_trace():
+    _ambient()
+    with patch.object(TracingManager, "_get_provider_manager", lambda self: _manager()):
+        runner = _real_runner()
+        agent = _agent()
+        agent.on_start = _raise
+        seen = {}
+        real_start = runner._lifecycle.start_trace
+
+        async def spy(*a, **kw):
+            owns = await real_start(*a, **kw)
+            seen["trace"] = get_current_trace_id()
+            return owns
+
+        runner._lifecycle.start_trace = spy
+        with contextlib.suppress(RuntimeError):
+            await runner.run(agent, "q")
+        assert seen["trace"]
+        _assert_ambient_back()
+        runner._lifecycle.start_trace = real_start
+        await _assert_next_run_gets_its_own_trace(runner, seen["trace"])
+
+
+async def test_run_stream_with_raising_on_start_closes_its_trace():
+    _ambient()
+    with patch.object(TracingManager, "_get_provider_manager", lambda self: _manager()):
+        runner = _real_runner()
+        agent = _agent()
+        agent.on_start = _raise
+        with contextlib.suppress(RuntimeError):
+            async with contextlib.aclosing(runner.run_stream(agent, "q")) as stream:
+                async for _event in stream:
+                    pass
+        _assert_ambient_back()
+        await _assert_next_run_gets_its_own_trace(runner, None)
+
+
+async def test_run_with_raising_on_error_closes_its_trace():
+    _ambient()
+    with patch.object(TracingManager, "_get_provider_manager", lambda self: _manager()):
+        runner = _real_runner()
+        agent = _agent()
+        agent.on_error = _raise
+
+        async def failing_loop(agent, messages, context, run_state):
+            raise ValueError("model failed")
+
+        runner._executor.execute_loop = failing_loop
+        with contextlib.suppress(RuntimeError):
+            await runner.run(agent, "q")
+        _assert_ambient_back()
+        await _assert_next_run_gets_its_own_trace(runner, None)
+
+
+async def test_run_with_open_circuit_breaker_closes_its_trace():
+    _ambient()
+    with patch.object(TracingManager, "_get_provider_manager", lambda self: _manager()):
+        runner = _real_runner()
+        for _ in range(runner._config.circuit_breaker_threshold):
+            runner._circuit_breaker.record_failure()
+        response = await runner.run(_agent(), "q")
+        assert response.status == ResponseStatus.ERROR
+        _assert_ambient_back()
+
+
+async def test_run_with_missing_strict_session_closes_its_trace():
+    from continuum.session.exceptions import SessionNotCreatedError
+
+    _ambient()
+    session_client = MagicMock(persistence_degraded=False)
+    session_client.get_session_metadata = AsyncMock(return_value=None)
+    with patch.object(TracingManager, "_get_provider_manager", lambda self: _manager()):
+        runner = _real_runner(session_client=session_client)
+        with contextlib.suppress(SessionNotCreatedError):
+            await runner.run(_agent(), "q", session_id="no-such-session", require_session=True)
+        _assert_ambient_back()
+
+
+async def test_run_cancelled_by_timeout_closes_its_trace():
+    import asyncio
+
+    _ambient()
+    with patch.object(TracingManager, "_get_provider_manager", lambda self: _manager()):
+        runner = _real_runner()
+        _stub_loop(runner, gate=asyncio.Event())  # never set: the run hangs
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(0.05):
+                await runner.run(_agent(), "q")
+        _assert_ambient_back()
+        await _assert_next_run_gets_its_own_trace(runner, None)
+
+
+async def test_workflow_run_cancelled_by_timeout_closes_its_trace():
+    import asyncio
+
+    from continuum.agent.workflow.sequential import SequentialAgent
+
+    _ambient()
+    with patch.object(TracingManager, "_get_provider_manager", lambda self: _manager()):
+        runner = _real_runner()
+        _stub_loop(runner, gate=asyncio.Event())
+        workflow = SequentialAgent(name="wf", agents=[_agent()])
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(0.05):
+                await runner.run(workflow, "q")
+        _assert_ambient_back()
+
+
+async def test_explicit_trace_id_is_not_kept_after_the_run():
+    # A run given trace_id= put that id in the task's context and never took it
+    # out, so the next run's own trace_id= was ignored.
+    _ambient()
+    with patch.object(TracingManager, "_get_provider_manager", lambda self: _manager()):
+        runner = _real_runner()
+        _stub_loop(runner)
+        first = await runner.run(_agent(), "q", trace_id="caller-trace-1")
+        assert first.trace_id == "caller-trace-1"
+        _assert_ambient_back()
+        second = await runner.run(_agent(), "q", trace_id="caller-trace-2")
+        assert second.trace_id == "caller-trace-2"
+        _assert_ambient_back()
+
+
+async def test_explicit_trace_id_is_not_kept_after_a_stream():
+    _ambient()
+    with patch.object(TracingManager, "_get_provider_manager", lambda self: _manager()):
+        runner = _real_runner()
+        stream = runner.run_stream(_agent(), "q", trace_id="caller-trace-s")
+        async with contextlib.aclosing(stream):
+            first = await stream.__anext__()
+            assert first.trace_id == "caller-trace-s"
+        _assert_ambient_back()
