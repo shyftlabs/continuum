@@ -55,7 +55,9 @@ class LLMConfig(BaseModel):
 
     # Advanced provider options
     api_base: str | None = None
-    api_key: str | None = None
+    # repr=False: str(config) and repr(config) leave the key out, so it cannot
+    # reach a log line or a trace that renders the config as text.
+    api_key: str | None = Field(default=None, repr=False)
     api_version: str | None = None
     custom_llm_provider: str | None = None
 
