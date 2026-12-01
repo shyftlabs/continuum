@@ -134,11 +134,23 @@ class ToolDefinition(BaseModel):
 
 
 class Usage(BaseModel):
-    """Token usage statistics for a completion."""
+    """Token usage statistics for a completion.
+
+    ``cache_read_tokens`` and ``cache_write_tokens`` are the prompt tokens read
+    from and written to the provider's prompt cache. Both are part of
+    ``prompt_tokens``; they are priced differently from the other input tokens.
+    """
 
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+
+
+def _count(value: Any) -> int:
+    """A token count from an SDK usage field: an int, else 0 (missing or None)."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
 class LLMResponse(BaseModel):
@@ -184,10 +196,13 @@ class LLMResponse(BaseModel):
 
         usage = None
         if response.usage:
+            # Cached prompt tokens are already counted in prompt_tokens.
+            details = getattr(response.usage, "prompt_tokens_details", None)
             usage = Usage(
                 prompt_tokens=response.usage.prompt_tokens,
                 completion_tokens=response.usage.completion_tokens,
                 total_tokens=response.usage.total_tokens,
+                cache_read_tokens=_count(getattr(details, "cached_tokens", None)),
             )
 
         return cls(
@@ -229,12 +244,19 @@ class LLMResponse(BaseModel):
 
         usage = None
         if response.usage:
-            prompt_tokens = response.usage.input_tokens
+            # Anthropic's input_tokens excludes the prompt-cache reads and
+            # writes; they are added so prompt_tokens counts the whole prompt,
+            # as it does for OpenAI-compatible responses.
+            cache_read = _count(getattr(response.usage, "cache_read_input_tokens", None))
+            cache_write = _count(getattr(response.usage, "cache_creation_input_tokens", None))
+            prompt_tokens = response.usage.input_tokens + cache_read + cache_write
             completion_tokens = response.usage.output_tokens
             usage = Usage(
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 total_tokens=prompt_tokens + completion_tokens,
+                cache_read_tokens=cache_read,
+                cache_write_tokens=cache_write,
             )
 
         finish_reason_map = {
