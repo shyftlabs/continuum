@@ -256,6 +256,7 @@ async def test_raising_workflow_ends_with_run_error_and_run_end():
             seen.append(e)
 
     assert [e.type for e in seen[-2:]] == [EventType.RUN_ERROR, EventType.RUN_END]
+    assert "usage" in seen[-1].data
     assert seen[-2].data["error_type"] == type(raised.value).__name__
     assert "write broke" in seen[-2].data["error"]
     assert seen[0].type == EventType.RUN_START
