@@ -763,6 +763,15 @@ class AgentRunner:
                     tags=tags,
                     require_session=require_session,
                 )
+            except asyncio.CancelledError:
+                # Cancelled from outside (a ParallelAgent timeout, a closed
+                # stream): end the step so a progress UI stops waiting on it.
+                sink.emit(
+                    EventType.AGENT_END,
+                    agent.name,
+                    {"step": True, "status": ResponseStatus.CANCELLED.value},
+                )
+                raise
             except Exception as e:
                 sink.emit(
                     EventType.AGENT_END,
@@ -1358,6 +1367,9 @@ class AgentRunner:
                     continue
                 getter.cancel()
                 break
+            # A step cancelled by a timeout can still be unwinding: its own
+            # AGENT_END would come after we stop reading, so end it here.
+            sink.close_open_steps()
             while not sink.queue.empty():
                 yield sink.queue.get_nowait()
             try:
@@ -2355,6 +2367,8 @@ class AgentRunner:
                 # Generator finalized in a different context than it started in
                 # (caller abandoned the stream without `aclosing()`, so the GC
                 # finalizer runs this `finally`). The token can't be reset across
-                # contexts; the per-task context copy means there's nothing to
-                # leak, so this is best-effort.
+                # contexts, so the agent's context config and policy stay active
+                # in the caller's task: a later direct `LLMClient.chat()` there
+                # uses them. Wrap the stream in `contextlib.aclosing()` (see
+                # docs/agent.md) so this `finally` runs in the caller's context.
                 pass
