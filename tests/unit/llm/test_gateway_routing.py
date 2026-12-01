@@ -613,6 +613,54 @@ def test_sync_stream_closed_early_or_failing_still_names_its_model():
     assert [e.get("served_model") for e in entries] == ["served-sync", "served-sync"]
 
 
+async def test_stream_retried_after_an_error_event_names_each_attempts_model():
+    """An error event before the first content chunk retries without stream_options.
+
+    Each attempt is its own HTTP response and entry, so each keeps its model.
+    """
+    from continuum.llm.config import LLMConfig
+    from continuum.llm.providers.openai_provider import OpenAIProvider
+
+    OpenAIProvider._stream_options_rejected.clear()
+    head = json.dumps(
+        {
+            "id": "c0",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "served-first",
+            "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+        }
+    )
+    error = json.dumps({"error": {"message": "stream_options is not supported"}})
+    sse = {**HEADERS, "content-type": "text/event-stream"}
+    bodies = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        bodies.append(body)
+        if "stream_options" in body:
+            return httpx.Response(200, headers=sse, text=f"data: {head}\n\ndata: {error}\n\n")
+        return httpx.Response(200, headers=sse, text=_model_stream("served-second"))
+
+    provider = _gateway_provider(handler)
+    set_trace_context(run_id="run-r")
+    try:
+        chunks = [
+            c.content
+            async for c in provider.astream(
+                [{"role": "user", "content": "q"}], LLMConfig(model="auto/mid")
+            )
+            if c.content
+        ]
+    finally:
+        OpenAIProvider._stream_options_rejected.clear()
+
+    assert chunks == ["x", "x"]
+    assert ["stream_options" in b for b in bodies] == [True, False]
+    entries = gateway_routing.pop_run("run-r")
+    assert [e.get("served_model") for e in entries] == ["served-first", "served-second"]
+
+
 async def test_retries_give_one_entry_per_attempt():
     replies = iter([503, 200])
 
