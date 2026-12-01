@@ -13,6 +13,7 @@ from collections.abc import AsyncIterator
 from contextlib import aclosing
 from typing import TYPE_CHECKING, Any
 
+from continuum.agent import types as agent_types
 from continuum.agent.base import BaseAgent
 from continuum.agent.config import RunnerConfig
 from continuum.agent.exceptions import (
@@ -66,7 +67,6 @@ from continuum.agent.types import (
     PrepareRunResult,
     ResponseStatus,
     RunContext,
-    TokenUsage,
     generate_run_id,
 )
 from continuum.agent.utils.circuit_breaker import CircuitBreaker, CircuitBreakerOpen
@@ -1337,7 +1337,11 @@ class AgentRunner:
                     type=EventType.RUN_END,
                     agent_name=agent.name,
                     run_id=context.run_id,
-                    data={"content": "", "turn_count": 0, "usage": TokenUsage().to_dict()},
+                    data={
+                        "content": "",
+                        "turn_count": 0,
+                        "usage": agent_types.TokenUsage().to_dict(),
+                    },
                     trace_id=context.trace_id,
                 )
                 raise
@@ -1531,7 +1535,7 @@ class AgentRunner:
                 type=EventType.RUN_END,
                 agent_name=agent.name,
                 run_id=_run_id,
-                data={"content": "", "turn_count": 0, "usage": TokenUsage().to_dict()},
+                data={"content": "", "turn_count": 0, "usage": agent_types.TokenUsage().to_dict()},
                 trace_id=trace_id,
             )
             return
@@ -1551,7 +1555,7 @@ class AgentRunner:
         turn = 0
         # Summed from the usage each provider reports on a stream's closing chunk,
         # plus any handoff child's usage. Set before the try so every RUN_END has it.
-        stream_usage = TokenUsage()
+        stream_usage = agent_types.TokenUsage()
         # Publish the run's policy context so every llm_client.chat() in this
         # streaming run is gated by the data-label model-routing policy. A fresh
         # Headroom compressor rides the same boundary so CCR retrieve
@@ -1747,7 +1751,7 @@ class AgentRunner:
             tool_rounds = ToolRoundTracker(agent)
             while turn < ctx.max_turns:
                 turn += 1
-                turn_usage = TokenUsage()
+                turn_usage = agent_types.TokenUsage()
                 # Filtered tools set by message_builder via apply_tool_attention.
                 tools = (
                     ctx.metadata.get("_filtered_tools") if ctx.metadata else None
