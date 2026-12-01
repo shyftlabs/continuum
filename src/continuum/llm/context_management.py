@@ -33,7 +33,7 @@ from continuum.llm.context_window import (
 from continuum.llm.types import ChatMessage
 from continuum.logging import get_logger, log_id
 from continuum.observability.metrics import get_metrics_collector
-from continuum.observability.trace_context import SpanScope, truncate_data
+from continuum.observability.trace_context import SpanScope, get_current_run_id, truncate_data
 
 logger = get_logger(__name__)
 
@@ -62,10 +62,11 @@ _summary_status: ContextVar[_SummaryStatus | None] = ContextVar(
 )
 
 
-# After a summary call fails with reuse on, the same older history (or one that
-# starts with it, as in the next tool step) gets the text fallback without a new
-# call for this long. Its fallback is not cached, so without this every tool
-# step of a turn waited out the summarizer again during an outage.
+# After a summary call fails with reuse on, the same older history (or, within
+# the same run, one that starts with it, as in the next tool step) gets the text
+# fallback without a new call for this long. Its fallback is not cached, so
+# without this every tool step of a turn waited out the summarizer again during
+# an outage. Another run that starts with the same messages is not covered.
 _FAILED_SUMMARY_TTL_SECONDS = 60.0
 
 
@@ -277,8 +278,8 @@ class SummaryCache:
 
     def __init__(self, ttl_seconds: int = 3600, max_size: int = DEFAULT_MAX_SIZE):
         self._cache: dict[str, tuple[list[dict[str, Any]], float]] = {}
-        # Keys of older histories whose summary call failed, with the time.
-        self._failed: dict[str, float] = {}
+        # Keys of older histories whose summary call failed: (time, run id).
+        self._failed: dict[str, tuple[float, str | None]] = {}
         self._lock = threading.Lock()
         self._ttl = ttl_seconds
         self._max_size = max_size
@@ -339,25 +340,33 @@ class SummaryCache:
         now = time.time()
         with self._lock:
             self._failed = {
-                k: t for k, t in self._failed.items() if now - t < _FAILED_SUMMARY_TTL_SECONDS
+                k: v for k, v in self._failed.items() if now - v[0] < _FAILED_SUMMARY_TTL_SECONDS
             }
             self._failed.pop(key, None)
-            self._failed[key] = now
+            self._failed[key] = (now, get_current_run_id())
             while len(self._failed) > self._max_size:
                 self._failed.pop(next(iter(self._failed)))
 
     def failed_recently(self, messages: list[dict[str, Any]], namespace: str = "") -> bool:
-        """True when summarizing ``messages``, or a prefix of them, failed in the
-        last ``_FAILED_SUMMARY_TTL_SECONDS``. The time is not refreshed, so the
-        summarizer is tried again after that."""
+        """True when summarizing ``messages`` failed in the last
+        ``_FAILED_SUMMARY_TTL_SECONDS``, or a prefix of them did in the same run
+        (the run's next tool step). A prefix that failed in another run, or
+        outside a run, does not count: another conversation can start with the
+        same messages. The time is not refreshed, so the summarizer is tried
+        again after that."""
         if not self._failed:
             return False
         keys = self._prefix_keys(messages, namespace)
+        run_id = get_current_run_id()
         now = time.time()
         with self._lock:
-            return any(
-                now - self._failed.get(k, float("-inf")) < _FAILED_SUMMARY_TTL_SECONDS for k in keys
-            )
+            for i, k in enumerate(keys):
+                record = self._failed.get(k)
+                if record is None or now - record[0] >= _FAILED_SUMMARY_TTL_SECONDS:
+                    continue
+                if i == len(keys) - 1 or (run_id is not None and record[1] == run_id):
+                    return True
+            return False
 
     def _evict_expired_and_lru(self) -> None:
         """Evict expired entries, then oldest if still over max_size. Must be called under lock."""
@@ -871,9 +880,9 @@ class ProgressiveContextManager:
             and config.summary_reuse_messages > 0
             and cache.failed_recently(older_messages, namespace)
         ):
-            # The summarizer failed on this history (or the start of it) moments
-            # ago, e.g. in the previous tool step: use the text fallback, uncached,
-            # instead of calling it again.
+            # The summarizer failed on this history (or, in this run, the start of
+            # it) moments ago, e.g. in the previous tool step: use the text
+            # fallback, uncached, instead of calling it again.
             logger.debug("Summary call failed recently for this history, using text fallback")
             summary_messages = self._text_summary(older_messages)
 

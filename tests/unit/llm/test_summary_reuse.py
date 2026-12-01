@@ -27,8 +27,10 @@ Covers:
 - compression goes through _summarize_messages, so overrides apply
 - one agent's setting does not become the process-wide fallback
 - with reuse on, a summary call that just failed is not repeated for the same
-  older history, or one that starts with it, for _FAILED_SUMMARY_TTL_SECONDS:
-  a tool loop during a summarizer outage makes no more calls than with reuse off
+  older history, or, in the same run, one that starts with it, for
+  _FAILED_SUMMARY_TTL_SECONDS: a tool loop during a summarizer outage makes no
+  more calls than with reuse off; another run (conversation) that starts with
+  the same messages still calls the summarizer
 - with reuse off, an override of _compress_summarize with the older
   ``(messages, model, config)`` signature still summarizes
 - the kept messages never start inside a tool exchange
@@ -46,6 +48,7 @@ from continuum.llm.context_management import (
     ProgressiveContextManager,
     SummaryCache,
 )
+from continuum.observability.trace_context import clear_trace_context, set_trace_context
 
 
 def _chat(turns: int) -> list[dict]:
@@ -264,7 +267,9 @@ async def test_compress_if_needed_on_a_small_window_keeps_the_summary():
 def _expire_failures(manager) -> None:
     """Age the recorded summary failures past _FAILED_SUMMARY_TTL_SECONDS."""
     for cache in manager._caches.values():
-        cache._failed = {k: t - _FAILED_SUMMARY_TTL_SECONDS - 1 for k, t in cache._failed.items()}
+        cache._failed = {
+            k: (t - _FAILED_SUMMARY_TTL_SECONDS - 1, run) for k, (t, run) in cache._failed.items()
+        }
 
 
 async def test_failed_summary_is_not_cached_or_reused():
@@ -517,8 +522,12 @@ async def _tool_loop_summary_calls(reuse: int) -> int:
     manager._context_window_manager.get_model_limits = MagicMock(
         return_value=MagicMock(effective_input_limit=10_000)
     )
-    for step in range(1, 7):
-        await manager.compress_if_needed(_tool_loop_step(step), "gpt-4o-mini", config=config)
+    set_trace_context(run_id=f"tool-loop-{reuse}")  # one run, as under the runner
+    try:
+        for step in range(1, 7):
+            await manager.compress_if_needed(_tool_loop_step(step), "gpt-4o-mini", config=config)
+    finally:
+        clear_trace_context()
     return llm.chat.await_count
 
 
@@ -536,6 +545,7 @@ async def test_a_recent_failure_covers_longer_histories_until_it_expires():
     config = ContextManagementConfig(keep_recent_messages=1, summary_reuse_messages=4)
     manager, llm = _manager(config)
     llm.chat = AsyncMock(side_effect=RuntimeError("summarizer down"))
+    set_trace_context(run_id="run-1")
 
     first, _ = await _turn(manager, config, 3)
     _, same = await _turn(manager, config, 3)
@@ -553,17 +563,46 @@ async def test_a_recent_failure_covers_longer_histories_until_it_expires():
     _expire_failures(manager)
     await _turn(manager, config, 4)
     assert llm.chat.await_count == 3
+    clear_trace_context()
+
+
+async def test_a_failure_in_another_run_does_not_cover_a_longer_history():
+    """Another conversation that starts with the same messages as one whose
+    summary just failed still calls the summarizer; the same history does not."""
+    config = ContextManagementConfig(keep_recent_messages=1, summary_reuse_messages=4)
+    manager, llm = _manager(config)
+    llm.chat = AsyncMock(side_effect=RuntimeError("summarizer down"))
+    try:
+        set_trace_context(run_id="run-a")
+        await _turn(manager, config, 3)
+        assert llm.chat.await_count == 1
+
+        set_trace_context(run_id="run-b")  # another conversation, same start
+        await _turn(manager, config, 4)
+        assert llm.chat.await_count == 2
+        await _turn(manager, config, 3)  # exactly the history that just failed
+        assert llm.chat.await_count == 2
+
+        clear_trace_context()  # outside a run: only the same history counts
+        await _turn(manager, config, 5)
+        assert llm.chat.await_count == 3
+    finally:
+        clear_trace_context()
 
 
 def test_failure_records_are_bounded():
     cache = SummaryCache(max_size=3)
-    for i in range(10):
-        cache.mark_failed([{"role": "user", "content": f"m{i}"}])
-    assert len(cache._failed) == 3
-    assert cache.failed_recently(
-        [{"role": "user", "content": "m9"}, {"role": "user", "content": "x"}]
-    )
-    assert not cache.failed_recently([{"role": "user", "content": "m0"}])
+    try:
+        set_trace_context(run_id="run-1")
+        for i in range(10):
+            cache.mark_failed([{"role": "user", "content": f"m{i}"}])
+        assert len(cache._failed) == 3
+        assert cache.failed_recently(
+            [{"role": "user", "content": "m9"}, {"role": "user", "content": "x"}]
+        )
+        assert not cache.failed_recently([{"role": "user", "content": "m0"}])
+    finally:
+        clear_trace_context()
 
 
 class _DevSignature(ProgressiveContextManager):
