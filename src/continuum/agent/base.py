@@ -124,6 +124,9 @@ class BaseAgent:
     gateway_mode: str | None = (
         None  # "strict" | "modest" | "quality" — overrides SMART_GATEWAY_DEFAULT_MODE
     )
+    # Send stream_options.include_usage on this agent's OpenAI-compatible streams.
+    # None follows LLM_STREAM_INCLUDE_USAGE; False for a server that fails on the field.
+    stream_include_usage: bool | None = None
 
     # Tools
     tools: list[ToolDefinition] | list[dict[str, Any]] = field(default_factory=list)
@@ -498,6 +501,7 @@ class BaseAgent:
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
             "extra_body": copy.deepcopy(self.extra_body),
+            "stream_include_usage": self.stream_include_usage,
             "tools": copy.deepcopy(self.tools),
             "tool_executor": self.tool_executor,
             "mcp_servers": list(self.mcp_servers),  # shallow OK — server instances are shared

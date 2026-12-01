@@ -13,14 +13,18 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
 from continuum.config import settings
-from continuum.llm import LLMClient
+from continuum.llm.client import LLMClient
 from continuum.llm.context_window import (
     ContextWindowManager,
     TruncationStrategy,
@@ -29,9 +33,59 @@ from continuum.llm.context_window import (
 from continuum.llm.types import ChatMessage
 from continuum.logging import get_logger, log_id
 from continuum.observability.metrics import get_metrics_collector
-from continuum.observability.trace_context import SpanScope, truncate_data
+from continuum.observability.trace_context import SpanScope, get_current_run_id, truncate_data
 
 logger = get_logger(__name__)
+
+# Message fields that make up a summary cache key.
+_KEY_FIELDS = ("role", "content", "tool_calls", "tool_call_id", "name")
+
+# A reused summary and the messages kept after it must fit under this share of
+# the compression threshold. Fitting just under the threshold left no room for
+# the next tool step of the same turn, which then summarized the reused summary.
+_REUSE_BUDGET_RATIO = 0.75
+
+
+class _SummaryStatus:
+    """Set by _summarize_with_status for the _compress_summarize call around it."""
+
+    __slots__ = ("used_fallback",)
+
+    def __init__(self) -> None:
+        self.used_fallback = False
+
+
+# Lets _compress_summarize go through _summarize_messages (which subclasses and
+# tests override) and still learn whether the text fallback was used.
+_summary_status: ContextVar[_SummaryStatus | None] = ContextVar(
+    "continuum_summary_status", default=None
+)
+
+
+# After a summary call fails with reuse on, the same older history (or, within
+# the same run, one that starts with it, as in the next tool step) gets the text
+# fallback without a new call for this long. Its fallback is not cached, so
+# without this every tool step of a turn waited out the summarizer again during
+# an outage. Another run that starts with the same messages is not covered.
+_FAILED_SUMMARY_TTL_SECONDS = 60.0
+
+
+def _reuse_budget(config: ContextManagementConfig, threshold_tokens: int) -> dict[str, int]:
+    """``threshold_tokens=`` for _compress_summarize, only when summary reuse is on.
+
+    A subclass that overrides _compress_summarize with the older
+    ``(messages, model, config)`` signature keeps working with reuse off (the
+    default): passing the keyword always made it raise TypeError, which the
+    callers catch and answer with truncation, so summarization was lost.
+    """
+    if config.summary_reuse_messages > 0:
+        return {"threshold_tokens": threshold_tokens}
+    return {}
+
+
+def _key_part(value: Any) -> bytes:
+    """One newline-terminated line of canonical JSON for the summary cache key."""
+    return (json.dumps(value, sort_keys=True, ensure_ascii=False, default=str) + "\n").encode()
 
 
 def _carries_tool_io(msg: dict[str, Any]) -> bool:
@@ -104,6 +158,15 @@ class ContextManagementConfig:
     # Caching
     enable_caching: bool = field(default_factory=lambda: settings.context_enable_caching)
     cache_ttl_seconds: int = field(default_factory=lambda: settings.context_cache_ttl_seconds)
+    # Reuse the summary cached for an earlier turn and keep the messages added
+    # since word for word, until there are more than this many of them; then
+    # summarize the whole older history afresh. Saves a summary call on most
+    # turns, but the model sees those messages verbatim. Only when the result
+    # fits under three quarters of the compression threshold. 0 (default) = off, summarize every
+    # turn the older history changes. Needs enable_caching.
+    summary_reuse_messages: int = field(
+        default_factory=lambda: settings.context_summary_reuse_messages
+    )
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
@@ -119,7 +182,57 @@ class ContextManagementConfig:
             "compression_strategy": self.compression_strategy.value,
             "enable_caching": self.enable_caching,
             "cache_ttl_seconds": self.cache_ttl_seconds,
+            "summary_reuse_messages": self.summary_reuse_messages,
         }
+
+
+# The running agent's context settings, published by the executor and by
+# run_stream for the duration of the run so the compression pass in
+# LLMClient.chat()/chat_stream() follows that agent's config rather than the
+# process-wide manager's. Same ambient pattern as
+# continuum.security.policy_context.
+_active_context_config: ContextVar[ContextManagementConfig | None] = ContextVar(
+    "continuum_active_context_config", default=None
+)
+
+
+def get_active_context_config() -> ContextManagementConfig | None:
+    """The context settings of the agent currently executing, if one published them."""
+    return _active_context_config.get()
+
+
+def set_active_context_config(
+    config: ContextManagementConfig | None,
+) -> Token[ContextManagementConfig | None]:
+    """Publish ``config`` as the active context settings; returns the token for
+    :func:`reset_active_context_config`. For use with try/finally where a context
+    manager does not fit (a streaming generator)."""
+    return _active_context_config.set(config)
+
+
+def reset_active_context_config(token: Token[ContextManagementConfig | None]) -> None:
+    """Restore the previous active context settings."""
+    _active_context_config.reset(token)
+
+
+@contextmanager
+def use_context_config(config: ContextManagementConfig | None) -> Iterator[None]:
+    """Publish ``config`` as the active context settings for the enclosed block.
+
+    ``None`` publishes nothing new: calls inside fall back to the process-wide
+    manager's config, as before.
+    """
+    token = set_active_context_config(config)
+    try:
+        yield
+    finally:
+        reset_active_context_config(token)
+
+
+def agent_context_config(agent: Any) -> ContextManagementConfig | None:
+    """The agent's own ``ContextManagementConfig``, or None when it sets none."""
+    agent_config = getattr(agent, "config", None)
+    return getattr(agent_config, "context_management", None) if agent_config else None
 
 
 @dataclass
@@ -137,6 +250,7 @@ class CompressionResult:
     summarization_used: bool = False
     truncation_used: bool = False
     cache_hit: bool = False
+    summary_reused: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
@@ -152,6 +266,7 @@ class CompressionResult:
             "summarization_used": self.summarization_used,
             "truncation_used": self.truncation_used,
             "cache_hit": self.cache_hit,
+            "summary_reused": self.summary_reused,
         }
 
 
@@ -163,12 +278,14 @@ class SummaryCache:
 
     def __init__(self, ttl_seconds: int = 3600, max_size: int = DEFAULT_MAX_SIZE):
         self._cache: dict[str, tuple[list[dict[str, Any]], float]] = {}
+        # Keys of older histories whose summary call failed: (time, run id).
+        self._failed: dict[str, tuple[float, str | None]] = {}
         self._lock = threading.Lock()
         self._ttl = ttl_seconds
         self._max_size = max_size
 
-    def _generate_key(self, messages: list[dict[str, Any]]) -> str:
-        """Generate cache key from messages."""
+    def _generate_key(self, messages: list[dict[str, Any]], namespace: str = "") -> str:
+        """Generate cache key from messages and the settings that shaped the summary."""
         # Create hash of message content (excluding timestamps/metadata).
         # Non-security cache key for summary dedup only — no trust boundary.
         # It is logged through log_id(), not sliced: an unkeyed digest of the
@@ -177,11 +294,79 @@ class SummaryCache:
         # characters of it gave them 32 bits to compare against. The keyed
         # pseudonym still lets a cache hit be matched to its store.
         # Uses sha256 (not md5) so static analysis never flags a weak-hash finding here.
-        content = []
+        # Each message is hashed whole: keying on a prefix let two conversations
+        # that start alike (a shared template, a pasted document) share a summary.
+        # Each part is one line of canonical JSON (JSON escapes newlines inside
+        # strings), so message boundaries are unambiguous, and
+        # tool_calls / tool_call_id / name are included so the same text with a
+        # different tool exchange is a different key. The namespace keeps agents
+        # with different summarization settings apart.
+        digest = hashlib.sha256(_key_part(namespace))
         for msg in messages:
-            content.append(f"{msg.get('role')}:{(msg.get('content') or '')[:100]}")
-        content_str = "|".join(content)
-        return hashlib.sha256(content_str.encode()).hexdigest()
+            digest.update(_key_part({f: msg.get(f) for f in _KEY_FIELDS}))
+        return digest.hexdigest()
+
+    def _prefix_keys(self, messages: list[dict[str, Any]], namespace: str = "") -> list[str]:
+        """Keys of ``messages[:1]``, ``messages[:2]``, ... — each equal to ``_generate_key``."""
+        digest = hashlib.sha256(_key_part(namespace))
+        keys = []
+        for msg in messages:
+            digest.update(_key_part({f: msg.get(f) for f in _KEY_FIELDS}))
+            keys.append(digest.copy().hexdigest())
+        return keys
+
+    def get_longest_prefix(
+        self, messages: list[dict[str, Any]], namespace: str = ""
+    ) -> tuple[int, list[dict[str, Any]]] | None:
+        """The summary cached for the longest proper prefix of ``messages``.
+
+        Returns ``(n, summary)`` where the summary covers ``messages[:n]``, or
+        None. In a chat the older part grows by a few messages a turn, so the
+        previous turn's summary is usually here.
+        """
+        keys = self._prefix_keys(messages[:-1], namespace)
+        now = time.time()
+        with self._lock:
+            for n in range(len(keys), 0, -1):
+                entry = self._cache.get(keys[n - 1])
+                if entry is not None and now - entry[1] < self._ttl:
+                    self._cache[keys[n - 1]] = (entry[0], now)
+                    return n, entry[0]
+        return None
+
+    def mark_failed(self, messages: list[dict[str, Any]], namespace: str = "") -> None:
+        """Record that summarizing ``messages`` just failed (see failed_recently)."""
+        key = self._generate_key(messages, namespace)
+        now = time.time()
+        with self._lock:
+            self._failed = {
+                k: v for k, v in self._failed.items() if now - v[0] < _FAILED_SUMMARY_TTL_SECONDS
+            }
+            self._failed.pop(key, None)
+            self._failed[key] = (now, get_current_run_id())
+            while len(self._failed) > self._max_size:
+                self._failed.pop(next(iter(self._failed)))
+
+    def failed_recently(self, messages: list[dict[str, Any]], namespace: str = "") -> bool:
+        """True when summarizing ``messages`` failed in the last
+        ``_FAILED_SUMMARY_TTL_SECONDS``, or a prefix of them did in the same run
+        (the run's next tool step). A prefix that failed in another run, or
+        outside a run, does not count: another conversation can start with the
+        same messages. The time is not refreshed, so the summarizer is tried
+        again after that."""
+        if not self._failed:
+            return False
+        keys = self._prefix_keys(messages, namespace)
+        run_id = get_current_run_id()
+        now = time.time()
+        with self._lock:
+            for i, k in enumerate(keys):
+                record = self._failed.get(k)
+                if record is None or now - record[0] >= _FAILED_SUMMARY_TTL_SECONDS:
+                    continue
+                if i == len(keys) - 1 or (run_id is not None and record[1] == run_id):
+                    return True
+            return False
 
     def _evict_expired_and_lru(self) -> None:
         """Evict expired entries, then oldest if still over max_size. Must be called under lock."""
@@ -196,9 +381,11 @@ class SummaryCache:
             oldest_key = min(self._cache, key=lambda k: self._cache[k][1])
             del self._cache[oldest_key]
 
-    def get(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+    def get(
+        self, messages: list[dict[str, Any]], namespace: str = ""
+    ) -> list[dict[str, Any]] | None:
         """Get cached summary if available and not expired."""
-        key = self._generate_key(messages)
+        key = self._generate_key(messages, namespace)
         with self._lock:
             if key in self._cache:
                 cached_messages, timestamp = self._cache[key]
@@ -212,9 +399,14 @@ class SummaryCache:
                     del self._cache[key]
         return None
 
-    def set(self, messages: list[dict[str, Any]], summary: list[dict[str, Any]]) -> None:
+    def set(
+        self,
+        messages: list[dict[str, Any]],
+        summary: list[dict[str, Any]],
+        namespace: str = "",
+    ) -> None:
         """Cache a summary."""
-        key = self._generate_key(messages)
+        key = self._generate_key(messages, namespace)
         with self._lock:
             self._cache[key] = (summary, time.time())
             self._evict_expired_and_lru()
@@ -269,17 +461,35 @@ class ProgressiveContextManager:
         self._config = config or ContextManagementConfig()
         self._llm_client = llm_client
         self._context_window_manager = context_window_manager or get_context_window_manager()
-        self._cache = (
-            SummaryCache(ttl_seconds=self._config.cache_ttl_seconds)
-            if self._config.enable_caching
-            else None
-        )
+        # One cache per TTL. Whether a call uses it follows that call's config,
+        # not the config of whichever agent created this (process-wide) manager.
+        self._caches: dict[int, SummaryCache] = {}
+        self._caches_lock = threading.Lock()
+        self._cache = self._cache_for(self._config)
         self._metrics = get_metrics_collector()
 
     @property
     def config(self) -> ContextManagementConfig:
         """Get current configuration."""
         return self._config
+
+    def _cache_for(self, config: ContextManagementConfig) -> SummaryCache | None:
+        """The summary cache a call with this config may use, or None when it opts out."""
+        if not config.enable_caching:
+            return None
+        with self._caches_lock:
+            cache = self._caches.get(config.cache_ttl_seconds)
+            if cache is None:
+                cache = SummaryCache(ttl_seconds=config.cache_ttl_seconds)
+                self._caches[config.cache_ttl_seconds] = cache
+            return cache
+
+    @staticmethod
+    def _cache_namespace(config: ContextManagementConfig) -> str:
+        return (
+            f"{config.summarization_model}|{config.summarization_temperature}"
+            f"|{config.summarization_max_tokens}"
+        )
 
     def _get_llm_client(self) -> LLMClient | None:
         """Get LLM client for summarization."""
@@ -399,6 +609,7 @@ class ProgressiveContextManager:
                         messages=messages,
                         model=model,
                         config=effective_config,
+                        **_reuse_budget(effective_config, threshold_tokens),
                     )
                 else:  # TRUNCATE_OLDEST
                     compressed, result = await self._compress_truncate(
@@ -422,6 +633,7 @@ class ProgressiveContextManager:
                         "compression_ratio": result.compression_ratio,
                         "summarization_used": result.summarization_used,
                         "cache_hit": result.cache_hit,
+                        "summary_reused": result.summary_reused,
                     },
                 )
 
@@ -511,6 +723,7 @@ class ProgressiveContextManager:
                 messages=messages,
                 model=model,
                 config=config,
+                **_reuse_budget(config, threshold_tokens),
             )
 
             # Check if summarization was sufficient
@@ -554,8 +767,16 @@ class ProgressiveContextManager:
         messages: list[dict[str, Any]],
         model: str,
         config: ContextManagementConfig,
+        threshold_tokens: int | None = None,
     ) -> tuple[list[dict[str, Any]], CompressionResult]:
-        """Compress by summarizing older messages."""
+        """Compress by summarizing older messages.
+
+        ``threshold_tokens`` is the budget an earlier turn's reused summary must
+        fit under, with the messages kept after it; without one, no summary is
+        reused. The callers pass it only when ``summary_reuse_messages`` is above
+        0, so an override with the ``(messages, model, config)`` signature still
+        works with reuse off.
+        """
         if not messages:
             return [], CompressionResult(
                 original_token_count=0,
@@ -617,23 +838,75 @@ class ProgressiveContextManager:
         # Check cache
         summary_messages = None
         cache_hit = False
-        if self._cache:
-            summary_messages = self._cache.get(older_messages)
+        cache = self._cache_for(config)
+        namespace = self._cache_namespace(config)
+        if cache:
+            summary_messages = cache.get(older_messages, namespace)
             if summary_messages:
                 cache_hit = True
                 logger.debug("Using cached summary")
 
-        # Summarize if not cached
-        if not summary_messages:
-            summary_messages = await self._summarize_messages(
-                messages=older_messages,
-                model=model,
-                config=config,
-            )
+        # Reuse an earlier turn's summary while few messages were added since:
+        # those stay word for word after it, and no summary call is made. Only
+        # when the result fits the token budget with headroom
+        # (_REUSE_BUDGET_RATIO): over it, a later truncation would drop the
+        # summary first (it is the oldest message), and a second compression
+        # would summarize the summary. Never when the kept messages
+        # would start inside a tool exchange, which providers reject.
+        reused = False
+        if (
+            not summary_messages
+            and cache
+            and config.summary_reuse_messages > 0
+            and threshold_tokens is not None
+        ):
+            earlier = cache.get_longest_prefix(older_messages, namespace)
+            if earlier is not None:
+                covered, previous = earlier
+                tail = older_messages[covered:]
+                if len(tail) <= config.summary_reuse_messages and not _carries_tool_io(tail[0]):
+                    candidate = system_messages + previous + tail + recent_messages
+                    if self._context_window_manager.count_tokens(candidate, model) <= int(
+                        threshold_tokens * _REUSE_BUDGET_RATIO
+                    ):
+                        summary_messages = previous + tail
+                        reused = True
 
-            # Cache the summary
-            if self._cache and summary_messages:
-                self._cache.set(older_messages, summary_messages)
+        # Summarize if not cached
+        summarized = False
+        if (
+            not summary_messages
+            and cache
+            and config.summary_reuse_messages > 0
+            and cache.failed_recently(older_messages, namespace)
+        ):
+            # The summarizer failed on this history (or, in this run, the start of
+            # it) moments ago, e.g. in the previous tool step: use the text
+            # fallback, uncached, instead of calling it again.
+            logger.debug("Summary call failed recently for this history, using text fallback")
+            summary_messages = self._text_summary(older_messages)
+
+        if not summary_messages:
+            status = _SummaryStatus()
+            token = _summary_status.set(status)
+            try:
+                summary_messages = await self._summarize_messages(
+                    messages=older_messages,
+                    model=model,
+                    config=config,
+                )
+            finally:
+                _summary_status.reset(token)
+            summarized = not status.used_fallback
+
+            # Cache a new summary. With reuse on, not the text fallback used when
+            # the summary call failed: a later turn would reuse it instead of
+            # trying the model again. With reuse off the fallback is cached, as
+            # before, so the same history does not wait out the summarizer again.
+            if cache and summary_messages and (summarized or config.summary_reuse_messages <= 0):
+                cache.set(older_messages, summary_messages, namespace)
+            elif cache and not summarized:
+                cache.mark_failed(older_messages, namespace)
 
         # Combine: system + summary + recent
         compressed = system_messages + summary_messages + recent_messages
@@ -652,6 +925,7 @@ class ProgressiveContextManager:
             latency_ms=0.0,  # Will be set by caller
             summarization_used=True,
             cache_hit=cache_hit,
+            summary_reused=reused,
         )
 
     async def _compress_truncate(
@@ -695,10 +969,23 @@ class ProgressiveContextManager:
         config: ContextManagementConfig,
     ) -> list[dict[str, Any]]:
         """Summarize a list of messages using LLM."""
+        summary, summarized = await self._summarize_with_status(messages, model, config)
+        status = _summary_status.get()
+        if status is not None and not summarized:
+            status.used_fallback = True
+        return summary
+
+    async def _summarize_with_status(
+        self,
+        messages: list[dict[str, Any]],
+        model: str,
+        config: ContextManagementConfig,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Summarize with the LLM. The flag is False when the text fallback was used."""
         llm_client = self._get_llm_client()
         if not llm_client:
             logger.warning("No LLM client available for summarization, using text fallback")
-            return self._text_summary(messages)
+            return self._text_summary(messages), False
 
         # Build summarization prompt
         conversation_text = self._format_messages_for_summary(messages)
@@ -753,6 +1040,13 @@ SUMMARY:"""
                 )
 
                 summary_content = summary_response.content or ""
+                if not summary_content.strip() and config.summary_reuse_messages > 0:
+                    # With reuse on, an empty reply is no summary: use the text
+                    # fallback, which is then neither cached nor reused. With
+                    # reuse off the empty summary is kept and cached, as before.
+                    logger.warning("Summarization returned no text, using text fallback")
+                    span.set_error("Empty summary")
+                    return self._text_summary(messages), False
 
                 # Create summary message
                 summary_message = {
@@ -762,7 +1056,7 @@ SUMMARY:"""
 
                 span.set_output(truncate_data({"summary_length": len(summary_content)}))
 
-                return [summary_message]
+                return [summary_message], True
 
             except TimeoutError:
                 logger.warning("Summarization timed out, using text fallback")
@@ -776,7 +1070,7 @@ SUMMARY:"""
                         "timeout": config.summarization_timeout,
                     },
                 )
-                return self._text_summary(messages)
+                return self._text_summary(messages), False
             except Exception as e:
                 logger.warning("Summarization failed: %s, using text fallback", e)
                 span.set_error(str(e))
@@ -789,7 +1083,7 @@ SUMMARY:"""
                         "original_model": model,
                     },
                 )
-                return self._text_summary(messages)
+                return self._text_summary(messages), False
 
     def _format_messages_for_summary(self, messages: list[dict[str, Any]]) -> str:
         """Format messages for summarization prompt."""
@@ -806,7 +1100,7 @@ SUMMARY:"""
         summary_lines = [f"Previous conversation ({len(messages)} messages):"]
         for i, msg in enumerate(messages[:10], 1):  # First 10 messages
             role = msg.get("role", "unknown")
-            content = msg.get("content", "")[:100]
+            content = (msg.get("content") or "")[:100]
             if content:
                 summary_lines.append(f"{i}. {role}: {content}...")
         if len(messages) > 10:
@@ -831,8 +1125,12 @@ def get_progressive_context_manager(
     """
     Get the global progressive context manager.
 
+    One manager serves the process. Pass each agent's own config to
+    ``compress_if_needed``: thresholds, summarization settings and whether the
+    summary cache is used all follow that per-call config.
+
     Args:
-        config: Optional configuration override
+        config: Defaults for calls that pass no config (first call only)
 
     Returns:
         ProgressiveContextManager instance

@@ -167,11 +167,94 @@ async for event in runner.run_stream(agent, "Tell me a story"):
         ...
 ```
 
+> **Close the stream if you stop early.** `run_stream()` makes the agent's
+> `context_management` the active one for the compression pass inside
+> `LLMClient.chat()` / `chat_stream()`, and restores the previous one when the
+> stream ends. If you `break` out of the loop, the stream ends only when it is
+> closed; left to garbage collection, the restore cannot run in your task, so
+> the agent's config stays active there and a later direct `LLMClient.chat()`
+> in the same task (a CLI loop, a queue worker) uses it. Wrap the stream in
+> `contextlib.aclosing()`:
+>
+> ```python
+> from contextlib import aclosing
+>
+> async with aclosing(runner.run_stream(agent, "Tell me a story")) as stream:
+>     async for event in stream:
+>         if event.type == EventType.CONTENT_COMPLETE:
+>             break
+> ```
+>
+> Known limits, none of which raises; the compression pass then uses another
+> context config: driving the stream with a new task per `__anext__()` (for
+> example a heartbeat with `asyncio.wait`) makes `chat_stream()` see no agent
+> config, so the process-wide one is used; two streams advanced alternately in
+> one task see each other's config; and your own `LLMClient.chat()` call
+> between events runs with the streaming agent's config. Pass
+> `context_config=` to such a call to choose its config.
+
 > Workflow agents (Sequential, Reflection, …) have no token-level stream — their
 > orchestration runs in `execute()` and returns a complete result. `run_stream()`
 > runs them to completion and emits the final result as a single
 > `CONTENT_DELTA` + `CONTENT_COMPLETE`, still wrapped in the normal
 > `RUN_START … RUN_END` events, so streaming callers keep working.
+
+Pass `stream_steps=True` to see a workflow's progress while it runs. Each step
+then sends `AGENT_START`, its tool calls (`TOOL_CALL_START` / `TOOL_CALL_END`
+with `tool_name` and `success`) and `AGENT_END` (with the step's `content` and
+`status`) as it happens, ahead of the final result. Step events carry
+`data["step"] = True` and `data["workflow"]` (the workflow's name), and use the
+workflow's `run_id`; `event.agent_name` is the step's agent. The final answer
+still arrives as the workflow's own `CONTENT_DELTA` / `CONTENT_COMPLETE`, so a UI
+that shows text should skip step events or show them as progress:
+
+```python
+async for event in runner.run_stream(pipeline, "Analyse fund X", stream_steps=True):
+    if event.data.get("step"):
+        if event.type == EventType.AGENT_START:
+            show_progress(f"{event.agent_name} working…")
+        elif event.type == EventType.TOOL_CALL_START:
+            show_progress(f"{event.agent_name}: {event.data['tool_name']}")
+    elif event.type == EventType.CONTENT_DELTA:
+        print(event.data["content"], end="")
+```
+
+Each step also has a `data["step_id"]` (1, 2, 3, ... in start order) on its
+`AGENT_START` / `AGENT_END` and on its tool events, so two steps of the same
+agent running at once (for example in a `ParallelAgent` or `DAGAgent`) can be
+told apart. A step that is cancelled (for example by a `ParallelAgent` or
+`ScatterAgent` timeout) still sends its `AGENT_END`, with `status`
+`"cancelled"`. If the workflow returns while such a step is still unwinding,
+the stream sends that `AGENT_END` itself before the final result. A tool call
+that is cancelled the same way gets a `TOOL_CALL_END` with `success: False`
+and `cancelled: True`, before its step's `AGENT_END`.
+
+A tool's `success` says whether the call returned a result. It is `False` when
+the call raised or the tool was not available to the step. It is `True` when
+an executor returned a result, even if that result reports a failure: the
+executor turns a tool's own error, or a policy or approval denial, into
+content for the model. A call that failed on the agent's executor and then ran
+on the global one also reports `success: True`.
+
+If the workflow raises, the stream sends `RUN_ERROR` and `RUN_END` with the
+same `run_id`, then raises the error.
+
+Closing or cancelling the stream early cancels the workflow task and stops
+reading its events. Work the workflow has already started can still finish:
+for example, a `ParallelAgent` cancels its branches without waiting for them,
+so a branch's in-flight LLM call can complete after the stream has closed. A
+plain `break` out of the `async for` does not close the stream while it is
+still referenced, so the workflow keeps running. Wrap the stream in
+`contextlib.aclosing` to close it when you leave the loop:
+
+```python
+from contextlib import aclosing
+
+async with aclosing(runner.run_stream(pipeline, "Analyse fund X", stream_steps=True)) as events:
+    async for event in events:
+        if event.type == EventType.AGENT_END and event.data.get("step"):
+            break  # aclosing closes the stream here and cancels the workflow task
+```
 
 ### Runner methods
 
@@ -888,6 +971,42 @@ agent = BaseAgent(
 
 Hooks run synchronously inside the runner. Keep them lightweight; for
 heavy work use `@observe` or push to a queue.
+
+### Steering after tool calls
+
+`AgentConfig.after_tool_round` runs after each round of tool calls with what
+the tools returned (`ToolRound`: this round's results, the run's history,
+`tools_used`). Return a string to add it as a system message before the next
+model call (at most `after_tool_round_max_nudges` times a run, default 1), or
+`None` to carry on. Once that many have gone in, the rule is still called after
+every round, but what it returns is ignored; `ToolRound.nudges_sent` says how
+many went in. System messages are not saved to the session.
+
+```python
+from continuum.agent.execution.tool_round import ToolRound
+
+def dead_end(r: ToolRound) -> str | None:
+    if all(x.is_empty(["no_results_found"]) for x in r.history):
+        unused = {"vector_search", "sql_query"} - r.tools_used
+        if unused:
+            return f"Those lookups returned nothing. Call {', '.join(sorted(unused))} now."
+    return None
+
+AgentConfig(after_tool_round=dead_end)
+```
+
+`think`, Headroom retrieve and handoff calls are left out of a round, so the
+rule sees the same rounds in `run` and `run_stream`; a round made only of
+them does not call it. A result that is not a string reaches the rule as JSON
+text; one that cannot be turned into text at all arrives as
+`<unprintable TypeName>`, so a strange tool result never fails the run.
+
+Like the hooks above, keep the rule lightweight. An async rule is awaited with
+no timeout, so a rule that hangs holds up the run; put your own
+`asyncio.wait_for` around slow work. Write the nudge yourself rather than
+pasting raw tool output into it: it goes in as a system message on every
+provider, and the direct Anthropic provider merges system messages into the
+top-level system prompt, so tool text there would carry system-level weight.
 
 ---
 

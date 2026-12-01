@@ -7,6 +7,8 @@ Extracted from AgentRunner to provide clean separation of concerns.
 from __future__ import annotations
 
 import json
+from collections import OrderedDict
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from continuum.agent.exceptions import (
@@ -15,6 +17,7 @@ from continuum.agent.exceptions import (
     StructuredOutputError,
 )
 from continuum.agent.execution.message_builder import CACHE_BREAKPOINT_KEY
+from continuum.agent.execution.tool_round import ToolRoundTracker
 from continuum.agent.execution.trace_capture import (
     capture_snapshot,
     record_llm_turn,
@@ -136,18 +139,184 @@ def _handoff_payload_key(reason: str | None, context: str | None) -> str:
 _MAX_STRUCTURED_OUTPUT_RETRIES = 1
 
 
+# Key in run(metadata=...) whose values are sent to the gateway with every model call.
+GATEWAY_METADATA_KEY = "gateway_metadata"
+
+# Limits on body.metadata, matching OpenAI's request metadata (16 keys, 64-character
+# keys, 512-character values) in case the gateway forwards it. The ids and tags
+# count towards the 16 keys; caller labels beyond that are dropped.
+_GATEWAY_MAX_KEYS = 16
+_GATEWAY_MAX_KEY_LEN = 64
+_GATEWAY_MAX_VALUE_LEN = 512
+
+
+def _gateway_value(value: Any) -> str:
+    """A label value as a string, at most 512 characters; nested values as JSON."""
+    if isinstance(value, str):
+        text = value
+    elif isinstance(value, (Mapping, list, tuple, set, frozenset)):
+        if isinstance(value, (set, frozenset)):
+            value = sorted(value, key=str)
+        try:
+            text = json.dumps(value, default=str, sort_keys=True, separators=(",", ":"))
+        except (TypeError, ValueError):
+            # Keys that are not strings or cannot be sorted together, or a value
+            # that contains itself: a label must never fail the run.
+            text = str(value)
+    else:
+        text = str(value)
+    return text[:_GATEWAY_MAX_VALUE_LEN]
+
+
+# Label warnings already logged, by (run id, kind): each is logged once per run,
+# not on every model call. Bounded so a long-lived process does not grow it.
+_GATEWAY_WARNED: OrderedDict[tuple[str, str], None] = OrderedDict()
+_GATEWAY_WARNED_MAX = 1024
+
+
+def _warn_once_per_run(context: RunContext, kind: str, msg: str, *args: Any) -> None:
+    key = (str(context.run_id), kind)
+    if key in _GATEWAY_WARNED:
+        return
+    _GATEWAY_WARNED[key] = None
+    if len(_GATEWAY_WARNED) > _GATEWAY_WARNED_MAX:
+        _GATEWAY_WARNED.popitem(last=False)
+    logger.warning(msg, *args)
+
+
+def _gateway_tags(context: RunContext) -> str:
+    """The run's tags, comma-joined, at most 512 characters.
+
+    Only whole tags are sent: a tag that would cross the limit is dropped, not
+    cut. A tag containing a comma would read as two tags, so it is skipped.
+    Both are logged once per run.
+    """
+    kept: list[str] = []
+    length = 0
+    with_comma = 0
+    dropped = 0
+    for tag in context.tags or []:
+        text = str(tag)
+        if "," in text:
+            with_comma += 1
+            continue
+        added = len(text) + (1 if kept else 0)
+        if length + added > _GATEWAY_MAX_VALUE_LEN:
+            dropped += 1
+            continue
+        kept.append(text)
+        length += added
+    if with_comma:
+        _warn_once_per_run(
+            context,
+            "tag_comma",
+            "Skipped %d gateway tag(s) containing a comma: tags are sent comma-joined",
+            with_comma,
+        )
+    if dropped:
+        _warn_once_per_run(
+            context,
+            "tags_dropped",
+            "Dropped %d gateway tag(s): at most %d characters of tags are sent",
+            dropped,
+            _GATEWAY_MAX_VALUE_LEN,
+        )
+    return ",".join(kept)
+
+
 def _enrich_config_for_gateway(config: LLMConfig, context: RunContext) -> LLMConfig:
-    """Inject gateway metadata into body.metadata when Smart Gateway is configured."""
+    """Tag each model call for the Smart Gateway (``body.metadata``) so it can attribute cost.
+
+    Sends the session (or run) id, the trace id, the run's tags, and the labels
+    the caller passed as ``run(..., metadata={"gateway_metadata": {...}})`` --
+    for example a tenant, fund or feature -- as strings. The agent's own
+    ``extra_body["metadata"]`` is kept and counts as labels; the caller's
+    labels get the free slots first and win over an agent label of the same
+    name, and the ids and the run's tags win over both (a label named ``tags``
+    is not sent for a run with tags, even when every tag was dropped). The rest
+    of the agent's ``extra_body`` is kept as is.
+
+    Labels are capped at 16 keys in all (ids and tags included), 64-character
+    keys and 512-character values; nested values are sent as JSON. Tags are
+    sent whole: tags past 512 characters, and tags containing a comma, are
+    dropped. A
+    ``gateway_metadata`` that is not a mapping is ignored, and dropped or
+    clashing labels are logged, each once per run. Labels and tags leave the
+    process, so they must not hold personal data.
+    """
     if not settings.smart_gateway_url:
         return config
-    return config.with_overrides(
-        extra_body={
-            "metadata": {
-                "session_id": context.session_id or context.run_id,
-                "trace_id": context.trace_id,
-            }
-        }
-    )
+    labels = (context.metadata or {}).get(GATEWAY_METADATA_KEY) or {}
+    if not isinstance(labels, Mapping):
+        _warn_once_per_run(
+            context,
+            "not_mapping",
+            "Ignoring run metadata %r: expected a mapping of labels, got %s",
+            GATEWAY_METADATA_KEY,
+            type(labels).__name__,
+        )
+        labels = {}
+
+    extra_body = dict(config.extra_body or {})
+    own = extra_body.get("metadata")
+    own_labels = own if isinstance(own, Mapping) else {}
+
+    reserved: dict[str, Any] = {}
+    tags = _gateway_tags(context)
+    if tags:
+        reserved["tags"] = tags
+    reserved["session_id"] = context.session_id or context.run_id
+    reserved["trace_id"] = context.trace_id
+    # A run with tags owns the "tags" key even when every tag was dropped, so a
+    # label of that name is never sent as the run's tags.
+    blocked = set(reserved) | ({"tags"} if context.tags else set())
+
+    metadata: dict[str, Any] = {}
+    source_key: dict[str, str] = {}
+    room = _GATEWAY_MAX_KEYS - len(reserved)
+    dropped = 0
+    clashes: set[str] = set()
+    # The caller's per-run labels take the free slots first; the agent's own
+    # metadata fills what is left and never replaces a caller label.
+    caller_keys: set[str] = set()
+    for from_caller, items in ((True, labels.items()), (False, own_labels.items())):
+        for k, v in items:
+            name = str(k)
+            key = name[:_GATEWAY_MAX_KEY_LEN]
+            if v is None or not key or key in blocked:
+                continue
+            if key in metadata:
+                if source_key[key] != name:
+                    clashes.add(key)
+                if not from_caller and key in caller_keys:
+                    continue
+            elif len(metadata) >= room:
+                dropped += 1
+                continue
+            metadata[key] = _gateway_value(v)
+            source_key[key] = name
+            if from_caller:
+                caller_keys.add(key)
+    if clashes:
+        _warn_once_per_run(
+            context,
+            "clash",
+            "Gateway labels %s: different keys cut to the same 64 characters; the caller's "
+            "label is sent, else the agent's last one",
+            sorted(clashes),
+        )
+    if dropped:
+        _warn_once_per_run(
+            context,
+            "dropped",
+            "Dropped %d gateway label(s): at most %d keys are sent, ids and tags included",
+            dropped,
+            _GATEWAY_MAX_KEYS,
+        )
+    metadata.update(reserved)
+
+    extra_body["metadata"] = metadata
+    return config.with_overrides(extra_body=extra_body)
 
 
 def _usage_with_model(response: Any, fallback_model: str | None) -> TokenUsage:
@@ -233,14 +402,18 @@ class Executor(IExecutor):
         turns, reasoning pass, ReAct loop, structured-format — is gated
         automatically without threading policy params through each call. On
         handoff, the executor is re-entered for the new agent, refreshing the
-        ambient policy to that agent's store/name.
+        ambient policy to that agent's store/name. The agent's own
+        ``ContextManagementConfig`` is published the same way, so the compression
+        pass inside ``llm_client.chat()`` follows it.
         """
+        from continuum.llm.context_management import agent_context_config, use_context_config
         from continuum.llm.headroom.compressor import use_run_compressor_if_enabled
         from continuum.security.policy_context import use_active_policy
 
         with (
             use_active_policy(getattr(agent, "policy_store", None), agent.name, context),
             use_run_compressor_if_enabled(),
+            use_context_config(agent_context_config(agent)),
         ):
             return await self._execute_loop_impl(agent, messages, context, run_state)
 
@@ -289,6 +462,7 @@ class Executor(IExecutor):
                 reasoning_usage.total_tokens,
             )
 
+        tool_rounds = ToolRoundTracker(agent)
         while turn < context.max_turns:
             turn += 1
             run_state.turn_count = turn
@@ -867,6 +1041,9 @@ class Executor(IExecutor):
                                         "content": f"Handoff failed: {handoff_result.error or 'Unknown error'}",
                                     }
                                 )
+
+                    if regular_tool_calls:
+                        await tool_rounds.after_round(turn, regular_tool_calls, messages)
 
                     # Update state
                     from continuum.agent.utils.message_utils import message_to_dict
