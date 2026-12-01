@@ -914,7 +914,9 @@ AgentConfig(after_tool_round=dead_end)
 
 `think`, Headroom retrieve and handoff calls are left out of a round, so the
 rule sees the same rounds in `run` and `run_stream`; a round made only of
-them does not call it.
+them does not call it. A result that is not a string reaches the rule as JSON
+text; one that cannot be turned into text at all arrives as
+`<unprintable TypeName>`, so a strange tool result never fails the run.
 
 Like the hooks above, keep the rule lightweight. An async rule is awaited with
 no timeout, so a rule that hangs holds up the run; put your own

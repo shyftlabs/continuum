@@ -355,6 +355,35 @@ async def test_non_serialisable_tool_result_does_not_fail_the_run():
     assert all(isinstance(r.content, str) for r in round_.results)
 
 
+async def test_tool_result_whose_str_raises_or_nests_too_deeply_does_not_fail_the_run():
+    class BadStr:
+        def __str__(self):
+            raise RuntimeError("no str")
+
+        __repr__ = __str__
+
+    deep: list = []
+    for _ in range(100_000):
+        deep = [deep]
+
+    seen: list[ToolRound] = []
+    tracker = ToolRoundTracker(_agent(lambda r: seen.append(r)))
+    msgs = [
+        {"role": "tool", "tool_call_id": "c1", "content": {"at": BadStr()}},
+        {"role": "tool", "tool_call_id": "c2", "content": BadStr()},
+        {"role": "tool", "tool_call_id": "c3", "content": deep},
+    ]
+
+    await tracker.after_round(1, [_tc("c1", "a"), _tc("c2", "b"), _tc("c3", "c")], msgs)
+
+    [round_] = seen
+    assert [r.content for r in round_.results] == [
+        "<unprintable dict>",
+        "<unprintable BadStr>",
+        "<unprintable list>",
+    ]
+
+
 async def test_calls_with_the_same_or_no_id_each_get_their_own_result():
     seen: list[ToolRound] = []
     tracker = ToolRoundTracker(_agent(lambda r: seen.append(r)))

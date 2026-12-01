@@ -93,8 +93,12 @@ def _as_text(content: Any) -> str:
         return content
     try:
         return json.dumps(content, default=str)
-    except (TypeError, ValueError):  # e.g. a circular reference
+    except Exception:  # circular, too deeply nested (RecursionError), a failing __str__
+        pass
+    try:
         return str(content)
+    except Exception:
+        return f"<unprintable {type(content).__name__}>"
 
 
 def _round_replies(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
