@@ -18,6 +18,7 @@ import time
 from collections.abc import Callable
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from continuum.logging import get_logger
@@ -238,6 +239,41 @@ def clear_trace_context() -> None:
     _run_id.set(None)
 
 
+def snapshot_trace_context() -> dict[str, Any]:
+    """Return the current trace context values, for ``apply_trace_context``.
+
+    Unlike a ``TraceContextToken`` this holds plain values, so it can be put
+    back from a different context (a token only resets in the context that
+    made it).
+    """
+    return {
+        "trace_id": _trace_id.get(),
+        "trace_client": _trace_client.get(),
+        "span_id": _span_id.get(),
+        "span_client": _span_client.get(),
+        "user_id": _user_id.get(),
+        "session_id": _session_id.get(),
+        "agent_name": _agent_name.get(),
+        "run_id": _run_id.get(),
+    }
+
+
+def apply_trace_context(snapshot: dict[str, Any]) -> None:
+    """Set every trace context value from ``snapshot_trace_context()`` output.
+
+    Missing keys are set to None, so ``apply_trace_context({})`` is the same as
+    ``clear_trace_context()``.
+    """
+    _trace_id.set(snapshot.get("trace_id"))
+    _trace_client.set(snapshot.get("trace_client"))
+    _span_id.set(snapshot.get("span_id"))
+    _span_client.set(snapshot.get("span_client"))
+    _user_id.set(snapshot.get("user_id"))
+    _session_id.set(snapshot.get("session_id"))
+    _agent_name.set(snapshot.get("agent_name"))
+    _run_id.set(snapshot.get("run_id"))
+
+
 def set_sampling_enabled(enabled: bool) -> Token[bool]:
     """Set sampling enabled state."""
     return _sampling_enabled.set(enabled)
@@ -329,17 +365,27 @@ class SpanScope:
         input: Any | None = None,
         metadata: dict[str, Any] | None = None,
         level: str = "DEFAULT",
+        as_type: str = "span",
     ):
         self.name = name
         self.input = input
         self.metadata = metadata or {}
         self.level = level
+        # "generation" records a model call: Langfuse prices it from model + usage.
+        self.as_type = as_type
+        # Whether the observation was actually created as a generation; a backend
+        # that has no generations gets a plain span and plain end() fields.
+        self._is_generation = False
         self._token: TraceContextToken | None = None
         self._span_client: StatefulSpanClient | None = None
         self._span_id: str | None = None
         self._start_time: float = 0
         self._output: Any = None
         self._error: str | None = None
+        self._model: str | None = None
+        self._usage: dict[str, int] | None = None
+        self._cache_usage: dict[str, int] = {}
+        self._completion_start: datetime | None = None
 
     def _create_span(self) -> None:
         """Create the span using provider manager or parent client."""
@@ -362,7 +408,11 @@ class SpanScope:
 
             # If we have a parent client, use it directly
             if parent is not None:
-                self._span_client = parent.span(
+                create = parent.span
+                if self.as_type == "generation" and hasattr(parent, "generation"):
+                    create = parent.generation
+                    self._is_generation = True
+                self._span_client = create(
                     id=self._span_id,
                     name=self.name,
                     input=truncated_input,
@@ -379,6 +429,7 @@ class SpanScope:
                 # No parent client, use ProviderManager
                 # CRITICAL: Spans require a parent trace. Never create a trace here.
                 from continuum.observability.provider_manager import get_provider_manager
+                from continuum.observability.providers.base import ProviderCapabilities
 
                 manager = get_provider_manager()
                 trace_id = get_current_trace_id()
@@ -398,7 +449,13 @@ class SpanScope:
                     parent_obs_id = get_parent_observation_id()
 
                     # Create span via provider manager (under existing trace)
-                    span_result = manager.span(
+                    # Providers without generations (e.g. a custom TRACE + SPAN
+                    # provider) keep getting the call as a span, as before.
+                    self._is_generation = self.as_type == "generation" and (
+                        manager.supports_feature(ProviderCapabilities.GENERATION)
+                    )
+                    create_obs = manager.generation if self._is_generation else manager.span
+                    span_result = create_obs(
                         trace_id=trace_id,
                         parent_observation_id=parent_obs_id,
                         name=self.name,
@@ -447,30 +504,57 @@ class SpanScope:
             # Truncate output if too large
             truncated_output = truncate_data(self._output)
 
+            fields: dict[str, Any] = {
+                "output": truncated_output,
+                "metadata": {**self.metadata, "latency_ms": round(latency_ms, 2)},
+                "level": "ERROR" if error else self.level,
+                "status_message": str(error) if error else None,
+            }
+            # The plain span fields, kept for a backend whose end() takes no
+            # generation fields (see below).
+            plain_fields = {**fields, "metadata": dict(fields["metadata"])}
+            if self._is_generation:
+                # Model and token counts let Langfuse price the call; the first
+                # output time gives time-to-first-token for streamed calls.
+                if self._usage:
+                    # Langfuse v3 reads usage_details; a v2 server ignores it and
+                    # reads only usage (then estimates tokens from the truncated
+                    # input instead). Send both.
+                    # usage_details splits the prompt-cache tokens out of input,
+                    # so each is priced at its own rate. A v2 server has no such
+                    # split: usage keeps the whole prompt as input.
+                    fields["usage_details"] = _usage_details(self._usage, self._cache_usage)
+                    fields["usage"] = {**self._usage, "unit": "TOKENS"}
+                    if self._model:
+                        fields["model"] = self._model
+                elif self._model:
+                    # No usage (stream closed early, or a provider that does not
+                    # report it): a model without usage makes a v2 server estimate
+                    # tokens from the truncated input and store a wrong cost, so
+                    # the model goes in metadata instead.
+                    fields["metadata"]["model"] = self._model
+                if self._completion_start:
+                    fields["completion_start_time"] = self._completion_start
+
             # Try to call end() on the client (works for Langfuse clients)
             if hasattr(self._span_client, "end"):
-                self._span_client.end(
-                    output=truncated_output,
-                    metadata={
-                        **self.metadata,
-                        "latency_ms": round(latency_ms, 2),
-                    },
-                    level="ERROR" if error else self.level,
-                    status_message=str(error) if error else None,
-                )
+                close = self._span_client.end
+            # If it doesn't have end(), it might be a different provider type
+            # Try to update it if it has an update method
+            elif hasattr(self._span_client, "update"):
+                close = self._span_client.update
             else:
-                # If it doesn't have end(), it might be a different provider type
-                # Try to update it if it has an update method
-                if hasattr(self._span_client, "update"):
-                    self._span_client.update(
-                        output=truncated_output,
-                        metadata={
-                            **self.metadata,
-                            "latency_ms": round(latency_ms, 2),
-                        },
-                        level="ERROR" if error else self.level,
-                        status_message=str(error) if error else None,
-                    )
+                close = None
+            if close is not None:
+                try:
+                    close(**fields)
+                except TypeError:
+                    # A custom backend that declares generations but whose end()
+                    # takes only span fields: end it as a span rather than
+                    # leaving it open.
+                    if fields.keys() == plain_fields.keys():
+                        raise
+                    close(**plain_fields)
 
         except Exception as e:
             logger.warning("Failed to end span '%s': %s", self.name, e)
@@ -488,6 +572,33 @@ class SpanScope:
         except Exception:
             # Fail safe: never let a redaction error leak raw output to telemetry.
             self._output = {"_redacted": "redaction error"}
+
+    def set_generation(self, *, model: str | None = None, usage: Any | None = None) -> None:
+        """Record the model and token usage of a model call (generation only).
+
+        ``usage`` is anything with prompt_tokens / completion_tokens / total_tokens.
+        """
+        if model:
+            self._model = model
+        if usage is not None:
+            prompt = int(getattr(usage, "prompt_tokens", 0) or 0)
+            completion = int(getattr(usage, "completion_tokens", 0) or 0)
+            total = int(getattr(usage, "total_tokens", 0) or 0) or prompt + completion
+            if prompt or completion:
+                self._usage = {"input": prompt, "output": completion, "total": total}
+                # Prompt-cache tokens (part of prompt_tokens) are priced apart.
+                cache_read = _token_count(getattr(usage, "cache_read_tokens", 0))
+                cache_write = _token_count(getattr(usage, "cache_write_tokens", 0))
+                self._cache_usage = {}
+                if cache_read:
+                    self._cache_usage["input_cache_read"] = cache_read
+                if cache_write:
+                    self._cache_usage["input_cache_creation"] = cache_write
+
+    def mark_first_output(self) -> None:
+        """Note when a streamed call produced its first output (once)."""
+        if self._completion_start is None:
+            self._completion_start = datetime.now(UTC)
 
     def set_error(self, error: str) -> None:
         """Set span error."""
@@ -533,6 +644,24 @@ class SpanScope:
 # =============================================================================
 # Utility Functions
 # =============================================================================
+
+
+def _token_count(value: Any) -> int:
+    """A token count: a non-negative int, else 0."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def _usage_details(usage: dict[str, int], cache: dict[str, int]) -> dict[str, int]:
+    """Langfuse usage_details: input without the cached prompt tokens, plus those apart.
+
+    The cache keys are the ones Langfuse prices prompt-cache tokens by
+    (``input_cache_read``, ``input_cache_creation``).
+    """
+    if not cache:
+        return dict(usage)
+    details = {**usage, "input": max(0, usage["input"] - sum(cache.values()))}
+    details.update(cache)
+    return details
 
 
 def truncate_data(data: Any, max_size: int = MAX_TRACE_DATA_SIZE) -> Any:

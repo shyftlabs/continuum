@@ -65,6 +65,32 @@ To disable the gateway (direct provider calls), set `SMART_GATEWAY_URL=`
 to the prefix table. Deleting the var from a shell after it was exported is
 not enough if it's still exported elsewhere; prefer the empty value.
 
+Each agent model call carries `body.metadata` for the gateway's cost and
+budget reports: `session_id`, `trace_id`, the run's `tags`, and any labels
+passed under `gateway_metadata` (sent as strings; the ids win over a label of
+the same name). An agent's own `extra_body["metadata"]` is kept and counts as
+labels; a caller label of the same name wins over it:
+
+```python
+await runner.run(agent, question, metadata={"gateway_metadata": {"org_id": org.id, "fund_id": fund.id}})
+```
+
+A handoff target's calls carry the same labels and tags. Nested values are sent
+as JSON, or as text when JSON cannot encode them (keys that are not strings, a
+value that contains itself). At most 16 keys are sent in all (the ids, tags and
+the agent's own metadata count), with keys cut to 64 characters and values to
+512; extra labels are dropped, and keys that are the same in their first 64
+characters keep the last value. Each of these, and a `gateway_metadata` that is
+not a mapping (ignored), is logged as a warning once per run. Labels and
+tags leave the process, so keep personal data (names, emails, free text) out of
+them; use opaque ids.
+
+Only agent model calls are labelled. Internal model calls carry neither the
+labels nor the session or trace id, so per-tenant cost and budgets miss them:
+context summaries, handoff history summaries, the parallel merge, the tier
+classifier and model-tier fallback, and the planner, router, scatter, debate,
+supervised, loop, reflection and memory calls.
+
 #### Which model the gateway ran
 
 Each agent or workflow run through the gateway lists what the gateway did in
@@ -211,6 +237,7 @@ A Pydantic model with full provider-agnostic settings.
 | `timeout` | `int` | `settings.llm_request_timeout` | Per-attempt seconds (not total). The whole call is hard-bounded at ~`timeout × (max_retries + 1)` + backoff via an overall deadline. |
 | `max_retries` | `int` | `settings.llm_max_retries` | SDK-level retries per call (wired into the provider client). Set `0` to make `timeout` a true single-attempt ceiling. |
 | `enable_fallback` | `bool` | `settings.llm_enable_fallback` | |
+| `stream_include_usage` | `bool` | `settings.llm_stream_include_usage` | Send `stream_options.include_usage` on OpenAI-compatible streams. `False` for a server that fails on the field. For agents, set `BaseAgent(stream_include_usage=False)`; `LLMConfig.from_agent_config` carries it (unset follows `LLM_STREAM_INCLUDE_USAGE`) |
 | `response_format` | `dict \| type[BaseModel] \| None` | `None` | Structured output |
 | `json_mode` | `bool` | `False` | Simple `json_object` mode |
 | `user` | `str \| None` | `None` | Forwarded for billing |
@@ -271,6 +298,22 @@ ChatMessage(
 - `tool_calls: list[ToolCall] | None`
 - `finish_reason: str | None`
 - `is_finished: bool`
+- `usage: Usage | None` — on the closing chunk of an OpenAI-compatible stream
+
+OpenAI-compatible providers send `stream_options.include_usage` on every stream so the
+closing chunk carries token usage. If the stream fails to open with a 400, 422 or 501
+(or a 500 that names `stream_options`), the call is retried once without the field. If
+that retry opens, the server and model are remembered for the rest of the process and
+later streams to them skip the field (and report no usage) for one hour, after which it
+is sent again, so a server that gains support gets usage back without a restart. If the
+retry fails too, its error is raised and nothing is remembered.
+
+A server that accepts the request and rejects the field in an error event (a 200, then
+an SSE error) is retried once without the field if the event arrives before the first
+chunk is yielded; the skip is remembered only if that retry completes and the event named
+`stream_options` or `include_usage`. Once a chunk has been yielded, a retry could repeat
+output, so the error is raised. For such a server set `LLM_STREAM_INCLUDE_USAGE=false`,
+`BaseAgent(stream_include_usage=False)` or `LLMConfig(stream_include_usage=False)`.
 
 ### `ToolDefinition`
 ```python
@@ -281,7 +324,10 @@ ToolDefinition(
 ```
 
 ### `Usage`
-`prompt_tokens`, `completion_tokens`, `total_tokens`.
+`prompt_tokens`, `completion_tokens`, `total_tokens`, `cache_read_tokens`,
+`cache_write_tokens`. The two cache counts are prompt tokens read from and
+written to the provider's prompt cache; both are part of `prompt_tokens` (for
+Anthropic too, whose own `input_tokens` leaves them out).
 
 ---
 
@@ -422,7 +468,13 @@ new_messages, result = await mgr.compress_if_needed(messages, model="gpt-4o-mini
 `compressed_token_count`, `was_compressed`, `strategy_used`,
 `compression_ratio`, `latency_ms`, `cache_hit`, etc.
 
-To override per-agent: set `agent.config.context_management = cfg`.
+To override per-agent: set `agent.config.context_management = cfg`. The
+runner applies it both when it builds the agent's messages and in the
+compression pass inside `LLMClient.chat()` / `chat_stream()` on each turn.
+`get_progressive_context_manager()` returns one manager per process, and
+`compress_if_needed(config=None)` falls back to that manager's config, and so
+do both passes for an agent that sets no `context_management`. A direct
+`LLMClient.chat()` / `chat_stream()` call can pass `context_config=cfg`.
 
 ### Headroom compression (optional)
 
@@ -581,6 +633,43 @@ for prompt in big_batch:
   names no shape, so it stays a system-prompt instruction.
 - **Gemini + tools + JSON**: not supported simultaneously; the framework
   drops `json_mode` automatically when `tools` are present.
+- **Built-in providers are reused within an event loop.** Inside a running
+  loop, `get_provider()` returns the same OpenAI, Anthropic, Gemini or Smart
+  Gateway provider for the same client settings, so calls keep their
+  connections. Calls outside a loop get a new provider each time. A loop's
+  providers are dropped when the loop is closed, when its thread asks for a
+  provider from another loop (so a loop that is finished and never closed
+  does not hold them), or when that thread has ended. A thread that keeps its
+  own loop and calls `run_until_complete()` per request keeps its providers
+  between requests. Providers are built outside the internal lock, so one
+  thread building a provider does not hold up `get_provider()` in others.
+  Consequences:
+  - Everything read when a provider is built stays fixed in it until the
+    provider is dropped or `clear_provider_cache()` is called: a key read from
+    the environment, `CONTINUUM_TIMING_LOG`, the proxy variables
+    (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`) and the SDK's own defaults such
+    as `OPENAI_BASE_URL` or `ANTHROPIC_BASE_URL`. After changing any of them in
+    a running process, call `clear_provider_cache()`.
+  - Calls in one loop with the same client settings share one SDK client, so
+    they share its connection pool: at most 1,000 requests in flight at once
+    (the OpenAI and Anthropic SDK default); more wait for a free connection.
+    Before, each call had its own client, so there was no shared limit. To
+    allow more, use more client settings or loops, or build your own client
+    with a larger `httpx` limit.
+  - A test that patches `OpenAI` / `AsyncOpenAI` (or the Anthropic client)
+    can get a provider an earlier test built in the same loop, with that
+    test's mock. Clear the cache around each test:
+
+    ```python
+    import pytest
+    from continuum.llm.providers import clear_provider_cache
+
+    @pytest.fixture(autouse=True)
+    def _fresh_providers():
+        clear_provider_cache()
+        yield
+        clear_provider_cache()
+    ```
 - **`session_id` in `chat()`** triggers automatic Redis history loading
   *and* persistence. Pass `auto_session=False` if you want to manage
   history yourself.

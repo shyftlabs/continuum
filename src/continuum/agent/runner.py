@@ -10,8 +10,10 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from typing import TYPE_CHECKING, Any
 
+from continuum.agent import types as agent_types
 from continuum.agent.base import BaseAgent
 from continuum.agent.config import RunnerConfig
 from continuum.agent.exceptions import (
@@ -25,13 +27,21 @@ from continuum.agent.execution.executor import (
     _MAX_STRUCTURED_OUTPUT_RETRIES,
     Executor,
     _enrich_config_for_gateway,
+    _usage_with_model,
 )
 from continuum.agent.execution.handoff_executor import HandoffExecutor
 from continuum.agent.execution.message_builder import MessageBuilder
 from continuum.agent.execution.run_finalizer import RunFinalizer
 from continuum.agent.execution.run_lifecycle import RunLifecycle
+from continuum.agent.execution.step_events import (
+    StepSink,
+    current_step_sink,
+    open_step_sink,
+    step_scope,
+)
 from continuum.agent.execution.stream_executor import StreamExecutor
 from continuum.agent.execution.tool_handler import ToolHandler
+from continuum.agent.execution.tool_round import ToolRoundTracker
 from continuum.agent.execution.trace_capture import (
     capture_snapshot,
     latest_step_payload,
@@ -57,6 +67,7 @@ from continuum.agent.types import (
     PrepareRunResult,
     ResponseStatus,
     RunContext,
+    RunState,
     generate_run_id,
 )
 from continuum.agent.utils.circuit_breaker import CircuitBreaker, CircuitBreakerOpen
@@ -73,6 +84,11 @@ from continuum.config import settings as app_settings
 from continuum.core.container import Container, get_container
 from continuum.llm import gateway_routing
 from continuum.llm.config import LLMConfig
+from continuum.llm.context_management import (
+    agent_context_config,
+    reset_active_context_config,
+    set_active_context_config,
+)
 from continuum.llm.structured_output import (
     coerce_and_validate,
     is_pydantic_schema,
@@ -81,6 +97,7 @@ from continuum.llm.structured_output import (
     to_openai_response_format,
 )
 from continuum.logging import get_logger, log_content, log_id
+from continuum.observability.trace_context import get_current_trace_id
 from continuum.tools.tool_attention.router import _tool_name
 from continuum.utils.sanitization import (
     InvalidIdentifierError,
@@ -399,127 +416,135 @@ class AgentRunner:
         run_state.owns_trace = await self._lifecycle.start_trace(
             agent, context, run_state, input_preview
         )
-
-        # Caller is responsible for creating the session before calling runner.run().
-        # The runner loads/saves but never creates a session. When a session_id is
-        # passed, preflight it once here: if it doesn't exist, the caller forgot to
-        # call get_or_create_session — surface that loudly instead of silently
-        # losing history/memory downstream. Stateless runs (session_id=None) skip
-        # this entirely, so this never fires on an intentionally sessionless agent.
-        tool_context_state = None
-        session_metadata = None
-        if context.session_id and self.session_client:
-            from continuum.session.exceptions import (
-                SessionError,
-                SessionNotCreatedError,
-            )
-
-            try:
-                session_metadata = await self.session_client.get_session_metadata(
-                    context.session_id
+        # From here the run's trace is in the task's context. If anything below
+        # raises (strict session check, an on_start hook, message preparation),
+        # take it out again; otherwise the next run in the task joins it.
+        try:
+            # Caller is responsible for creating the session before calling runner.run().
+            # The runner loads/saves but never creates a session. When a session_id is
+            # passed, preflight it once here: if it doesn't exist, the caller forgot to
+            # call get_or_create_session — surface that loudly instead of silently
+            # losing history/memory downstream. Stateless runs (session_id=None) skip
+            # this entirely, so this never fires on an intentionally sessionless agent.
+            tool_context_state = None
+            session_metadata = None
+            if context.session_id and self.session_client:
+                from continuum.session.exceptions import (
+                    SessionError,
+                    SessionNotCreatedError,
                 )
-            except SessionError as e:
-                # A real session-store failure (e.g. Redis down) — NOT a
-                # "forgot to create" case. Skip the preflight quietly; the load
-                # path below surfaces the outage on its own.
-                logger.debug("Session preflight skipped (store error): %s", e)
-                session_metadata = None
-            else:
-                # In degrade mode a Redis outage makes get_session_metadata return
-                # None (empty in-memory fallback) even for a session that DOES
-                # exist in Redis. That's an outage, not a "forgot to create" — do
-                # not warn/raise for it; the load path surfaces the outage itself.
-                persistence_degraded = bool(
-                    getattr(self.session_client, "persistence_degraded", False)
-                )
-                if session_metadata is None and persistence_degraded:
-                    logger.debug(
-                        "Session preflight inconclusive: persistence degraded, cannot confirm session %r exists.",
-                        log_id(context.session_id),
+
+                try:
+                    session_metadata = await self.session_client.get_session_metadata(
+                        context.session_id
                     )
-                elif session_metadata is None:
-                    # Resolve strict mode: per-call require_session wins; else the
-                    # session config's strict_sessions flag.
-                    strict = require_session
-                    if strict is None:
-                        strict = bool(getattr(self.session_client.config, "strict_sessions", False))
-                    msg = (
-                        f"session_id={context.session_id!r} was passed to run() but no such "
-                        f"session exists in the session store. The runner does not create "
-                        f"sessions — history and long-term memory for this run will NOT be "
-                        f"persisted. Create it first and pass the returned id:\n"
-                        f"    sid = await runner.session_client.get_or_create_session("
-                        f"user_id=..., conversation_id=...)\n"
-                        f"    await runner.run(agent, msg, session_id=sid, user_id=...)"
-                    )
-                    if strict:
-                        raise SessionNotCreatedError(msg, session_id=context.session_id)
-                    logger.warning(msg)
+                except SessionError as e:
+                    # A real session-store failure (e.g. Redis down) — NOT a
+                    # "forgot to create" case. Skip the preflight quietly; the load
+                    # path below surfaces the outage on its own.
+                    logger.debug("Session preflight skipped (store error): %s", e)
+                    session_metadata = None
                 else:
-                    # Session exists: check the write/search user_id alignment.
-                    # Memory WRITES scope by the session's user_id; memory SEARCHES
-                    # scope by the run's context.user_id. If they differ, stored
-                    # facts won't be retrievable — a silent, confusing mismatch.
-                    if (
-                        session_metadata.user_id
-                        and context.user_id
-                        and session_metadata.user_id != context.user_id
-                    ):
-                        logger.warning(
-                            "user_id mismatch: session %r was created with user_id=%r but run() received user_id=%r. Long-term memory is WRITTEN under the session's user_id but SEARCHED under run()'s — stored facts won't be found. Pass the same user_id to run() as the session was created with.",
+                    # In degrade mode a Redis outage makes get_session_metadata return
+                    # None (empty in-memory fallback) even for a session that DOES
+                    # exist in Redis. That's an outage, not a "forgot to create" — do
+                    # not warn/raise for it; the load path surfaces the outage itself.
+                    persistence_degraded = bool(
+                        getattr(self.session_client, "persistence_degraded", False)
+                    )
+                    if session_metadata is None and persistence_degraded:
+                        logger.debug(
+                            "Session preflight inconclusive: persistence degraded, cannot confirm session %r exists.",
                             log_id(context.session_id),
-                            log_id(session_metadata.user_id),
-                            log_id(context.user_id),
                         )
-
-            tool_context_state = await self._session_service.load_tool_context_state(
-                session_id=context.session_id,
-                trace_id=context.trace_id,
-                session_metadata=session_metadata,
-            )
-
-            if not tool_context_state.is_empty():
-                all_namespaces = tool_context_state.get_all_namespaces()
-                for namespace in all_namespaces:
-                    mcp_session_id = tool_context_state.get(namespace, "session_id")
-                    if mcp_session_id:
-                        logger.info(
-                            "Loaded MCP session_id from tool context: %s (namespace=%s)",
-                            log_id(mcp_session_id),
-                            namespace,
+                    elif session_metadata is None:
+                        # Resolve strict mode: per-call require_session wins; else the
+                        # session config's strict_sessions flag.
+                        strict = require_session
+                        if strict is None:
+                            strict = bool(
+                                getattr(self.session_client.config, "strict_sessions", False)
+                            )
+                        msg = (
+                            f"session_id={context.session_id!r} was passed to run() but no such "
+                            f"session exists in the session store. The runner does not create "
+                            f"sessions — history and long-term memory for this run will NOT be "
+                            f"persisted. Create it first and pass the returned id:\n"
+                            f"    sid = await runner.session_client.get_or_create_session("
+                            f"user_id=..., conversation_id=...)\n"
+                            f"    await runner.run(agent, msg, session_id=sid, user_id=...)"
                         )
-                        break
+                        if strict:
+                            raise SessionNotCreatedError(msg, session_id=context.session_id)
+                        logger.warning(msg)
+                    else:
+                        # Session exists: check the write/search user_id alignment.
+                        # Memory WRITES scope by the session's user_id; memory SEARCHES
+                        # scope by the run's context.user_id. If they differ, stored
+                        # facts won't be retrievable — a silent, confusing mismatch.
+                        if (
+                            session_metadata.user_id
+                            and context.user_id
+                            and session_metadata.user_id != context.user_id
+                        ):
+                            logger.warning(
+                                "user_id mismatch: session %r was created with user_id=%r but run() received user_id=%r. Long-term memory is WRITTEN under the session's user_id but SEARCHED under run()'s — stored facts won't be found. Pass the same user_id to run() as the session was created with.",
+                                log_id(context.session_id),
+                                log_id(session_metadata.user_id),
+                                log_id(context.user_id),
+                            )
 
-            if agent.tool_executor and hasattr(agent.tool_executor, "context_state"):
-                agent.tool_executor.context_state = tool_context_state
-            if self._tool_executor and hasattr(self._tool_executor, "context_state"):
-                self._tool_executor.context_state = tool_context_state
+                tool_context_state = await self._session_service.load_tool_context_state(
+                    session_id=context.session_id,
+                    trace_id=context.trace_id,
+                    session_metadata=session_metadata,
+                )
 
-        # Synchronize artifact clearing to prevent races between concurrent runs
-        async with self._artifact_lock:
-            if agent.tool_executor and hasattr(agent.tool_executor, "clear_run_artifacts"):
-                agent.tool_executor.clear_run_artifacts(run_id=context.run_id)
-            if self._tool_executor and hasattr(self._tool_executor, "clear_run_artifacts"):
-                self._tool_executor.clear_run_artifacts(run_id=context.run_id)
+                if not tool_context_state.is_empty():
+                    all_namespaces = tool_context_state.get_all_namespaces()
+                    for namespace in all_namespaces:
+                        mcp_session_id = tool_context_state.get(namespace, "session_id")
+                        if mcp_session_id:
+                            logger.info(
+                                "Loaded MCP session_id from tool context: %s (namespace=%s)",
+                                log_id(mcp_session_id),
+                                namespace,
+                            )
+                            break
 
-        if agent.on_start:
-            agent.on_start(agent, {"context": context, "input": input})
+                if agent.tool_executor and hasattr(agent.tool_executor, "context_state"):
+                    agent.tool_executor.context_state = tool_context_state
+                if self._tool_executor and hasattr(self._tool_executor, "context_state"):
+                    self._tool_executor.context_state = tool_context_state
 
-        # Publish the policy context around message prep too: prepare_messages can
-        # trigger proactive context compression, which makes its own llm_client.chat()
-        # call for summarization. Without this, that call would run before run()'s
-        # ambient publish and bypass the model-routing gate.
-        from continuum.security.policy_context import use_active_policy
+            # Synchronize artifact clearing to prevent races between concurrent runs
+            async with self._artifact_lock:
+                if agent.tool_executor and hasattr(agent.tool_executor, "clear_run_artifacts"):
+                    agent.tool_executor.clear_run_artifacts(run_id=context.run_id)
+                if self._tool_executor and hasattr(self._tool_executor, "clear_run_artifacts"):
+                    self._tool_executor.clear_run_artifacts(run_id=context.run_id)
 
-        with use_active_policy(getattr(agent, "policy_store", None), agent.name, context):
-            messages, user_message_index = await self._message_builder.prepare_messages(
-                agent,
-                input,
-                context,
-                tool_context_state=tool_context_state,
-                tool_executor=agent.tool_executor or self._tool_executor,
-            )
-        run_state.messages = [message_to_dict(m) for m in messages]
+            if agent.on_start:
+                agent.on_start(agent, {"context": context, "input": input})
+
+            # Publish the policy context around message prep too: prepare_messages can
+            # trigger proactive context compression, which makes its own llm_client.chat()
+            # call for summarization. Without this, that call would run before run()'s
+            # ambient publish and bypass the model-routing gate.
+            from continuum.security.policy_context import use_active_policy
+
+            with use_active_policy(getattr(agent, "policy_store", None), agent.name, context):
+                messages, user_message_index = await self._message_builder.prepare_messages(
+                    agent,
+                    input,
+                    context,
+                    tool_context_state=tool_context_state,
+                    tool_executor=agent.tool_executor or self._tool_executor,
+                )
+            run_state.messages = [message_to_dict(m) for m in messages]
+        except BaseException:
+            self._close_abandoned_trace(context, run_state)
+            raise
 
         return PrepareRunResult(
             success=True,
@@ -656,6 +681,10 @@ class AgentRunner:
                     trace_id=context.trace_id,
                     original_error=e,
                 ) from e
+            finally:
+                # Cancelled (e.g. by asyncio.timeout) before end_trace/report_error.
+                if owns_trace and context.trace_id and get_current_trace_id() == context.trace_id:
+                    self._lifecycle.restore_caller_context(context)
 
     # =========================================================================
     # Run (non-streaming)
@@ -698,6 +727,78 @@ class AgentRunner:
                 (default), use ``SessionConfig.strict_sessions``. Ignored for
                 stateless runs (``session_id=None``).
         """
+        sink = current_step_sink()
+        if sink is None or id(agent) == sink.root_agent_id:
+            return await self._run_impl(
+                agent,
+                input,
+                session_id=session_id,
+                conversation_id=conversation_id,
+                user_id=user_id,
+                context=context,
+                max_turns=max_turns,
+                trace_id=trace_id,
+                metadata=metadata,
+                tags=tags,
+                require_session=require_session,
+            )
+
+        # A step inside a workflow streamed with stream_steps=True: tell the
+        # caller it started and how it ended while the workflow keeps going.
+        # The step_id stays set while the step runs, so its tool events carry
+        # it and concurrent steps of one agent can be told apart.
+        with step_scope(sink.next_step_id()):
+            sink.emit(EventType.AGENT_START, agent.name, {"step": True})
+            try:
+                response = await self._run_impl(
+                    agent,
+                    input,
+                    session_id=session_id,
+                    conversation_id=conversation_id,
+                    user_id=user_id,
+                    context=context,
+                    max_turns=max_turns,
+                    trace_id=trace_id,
+                    metadata=metadata,
+                    tags=tags,
+                    require_session=require_session,
+                )
+            except Exception as e:
+                sink.emit(
+                    EventType.AGENT_END,
+                    agent.name,
+                    {"step": True, "status": ResponseStatus.ERROR.value, "error": str(e)},
+                )
+                raise
+            sink.emit(
+                EventType.AGENT_END,
+                agent.name,
+                {
+                    "step": True,
+                    "status": response.status.value,
+                    "content": response.content or "",
+                    "turn_count": response.turn_count,
+                    "error": response.error,
+                },
+            )
+        return response
+
+    async def _run_impl(
+        self,
+        agent: BaseAgent,
+        input: str | list[dict[str, Any]] | list[ChatMessage],
+        *,
+        session_id: str | None = None,
+        conversation_id: str | None = None,
+        user_id: str | None = None,
+        context: RunContext | None = None,
+        max_turns: int | None = None,
+        trace_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        tags: list[str] | None = None,
+        require_session: bool | None = None,
+    ) -> AgentResponse:
+        """Body of :meth:`run`, without step events."""
         # Workflow agents carry their orchestration in ``execute()``. Dispatch
         # them there: running one through the plain conversation loop would
         # silently flatten the whole workflow into a single bare LLM call using
@@ -741,6 +842,7 @@ class AgentRunner:
             self._circuit_breaker.check()
         except CircuitBreakerOpen as e:
             logger.error("Circuit breaker open for agent '%s': %s", agent.name, e)
+            self._close_abandoned_trace(ctx, run_state)
             return AgentResponse(
                 content=f"Service temporarily unavailable: {e}",
                 agent_name=agent.name,
@@ -889,6 +991,9 @@ class AgentRunner:
                 original_error=e,
             ) from e
         finally:
+            # A run that skipped finalize/handle_error (cancelled, or a hook such
+            # as on_error raised) still closes its trace; a no-op otherwise.
+            self._close_abandoned_trace(ctx, run_state)
             # A cancelled run skips handle_error; drop its entries here (a no-op
             # once the finalizer or handle_error claimed them).
             gateway_routing.claim_run(ctx.run_id)
@@ -1052,6 +1157,9 @@ class AgentRunner:
         ctx.recorder.trace.edit = {"override": override, "label": label}
 
         run_state = await self._context_service.create_run_state(target, ctx)
+        # fork() never calls start_trace, so it opens no trace of its own and
+        # must not tear down the caller's trace context when it finishes.
+        run_state.owns_trace = False
         run_state.agent_stack = resume_stack
         run_state.current_agent = target.name
         run_state.messages = list(messages)
@@ -1179,6 +1287,113 @@ class AgentRunner:
     # Run (streaming)
     # =========================================================================
 
+    def _close_abandoned_trace(self, ctx: RunContext, run_state: RunState) -> None:
+        """Close the trace of a run that ended without finalize or handle_error.
+
+        That is a stream the caller stopped early with ``aclose()``, a run
+        cancelled (e.g. by ``asyncio.timeout``), an open circuit breaker, a
+        missing strict session, or an ``on_start``/``on_error`` hook that
+        raised. Its trace is still the current one; without this the next run
+        in the same task joins it, and so does every run after that. A no-op
+        once the trace was closed. A plain ``break`` without ``aclose()`` is
+        not covered: asyncio finalizes the generator later, in another task's
+        copied context.
+        """
+        if run_state.owns_trace and ctx.trace_id and get_current_trace_id() == ctx.trace_id:
+            self._lifecycle.restore_caller_context(ctx)
+
+    async def _stream_workflow_steps(
+        self,
+        agent: BaseAgent,
+        input: str | list[dict[str, Any]],
+        *,
+        session_id: str | None,
+        conversation_id: str | None,
+        user_id: str | None,
+        max_turns: int | None,
+        trace_id: str | None,
+        metadata: dict[str, Any] | None,
+    ) -> AsyncIterator[AgentEvent | AgentResponse]:
+        """Run a workflow agent in a task and pass on its step events as they come.
+
+        Yields RUN_START and AGENT_START first, then the step events, then the
+        workflow's AgentResponse as the last item.
+        """
+        context = create_run_context(
+            session_id=session_id,
+            conversation_id=conversation_id,
+            user_id=user_id,
+            trace_id=trace_id,
+            max_turns=max_turns or agent.config.max_turns,
+            metadata=metadata or {},
+        )
+        sink = StepSink(
+            workflow_name=agent.name,
+            run_id=context.run_id,
+            root_agent_id=id(agent),
+            trace_id=context.trace_id,
+        )
+        yield AgentEvent(
+            type=EventType.RUN_START,
+            agent_name=agent.name,
+            run_id=context.run_id,
+            data={"input": input if isinstance(input, str) else "[messages]"},
+            trace_id=context.trace_id,
+        )
+        yield AgentEvent(
+            type=EventType.AGENT_START,
+            agent_name=agent.name,
+            run_id=context.run_id,
+            trace_id=context.trace_id,
+        )
+        with open_step_sink(sink):
+            task = asyncio.create_task(self.run(agent, input, context=context))
+        getter: asyncio.Future[AgentEvent] | None = None
+        try:
+            while True:
+                getter = asyncio.ensure_future(sink.queue.get())
+                await asyncio.wait({getter, task}, return_when=asyncio.FIRST_COMPLETED)
+                if getter.done():
+                    yield getter.result()
+                    continue
+                getter.cancel()
+                break
+            while not sink.queue.empty():
+                yield sink.queue.get_nowait()
+            try:
+                response = await task
+            except Exception as e:
+                # RUN_START is already out: close the run as the single-agent
+                # stream does, then let the error through unchanged.
+                yield AgentEvent(
+                    type=EventType.RUN_ERROR,
+                    agent_name=agent.name,
+                    run_id=context.run_id,
+                    data={"error": str(e), "error_type": type(e).__name__},
+                    trace_id=context.trace_id,
+                )
+                yield AgentEvent(
+                    type=EventType.RUN_END,
+                    agent_name=agent.name,
+                    run_id=context.run_id,
+                    data={
+                        "content": "",
+                        "turn_count": 0,
+                        "usage": agent_types.TokenUsage().to_dict(),
+                    },
+                    trace_id=context.trace_id,
+                )
+                raise
+        finally:
+            # The consumer may have stopped early (cancelled, or closed the
+            # stream): stop the workflow and the pending get, and wait for both
+            # so no task is left behind.
+            pending = [t for t in (getter, task) if t is not None]
+            for t in pending:
+                t.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        yield response
+
     async def run_stream(
         self,
         agent: BaseAgent,
@@ -1191,6 +1406,7 @@ class AgentRunner:
         trace_id: str | None = None,
         metadata: dict[str, Any] | None = None,
         require_session: bool | None = None,
+        stream_steps: bool = False,
     ) -> AsyncIterator[AgentEvent]:
         """Run an agent with streaming output.
 
@@ -1208,6 +1424,15 @@ class AgentRunner:
             async with aclosing(runner.run_stream(agent, input)) as stream:
                 async for event in stream:
                     ...
+
+        Args:
+            stream_steps: Workflow agents only. When True, each step's
+                ``AGENT_START`` / ``AGENT_END`` (with its output) and its tool
+                calls (``TOOL_CALL_START`` / ``TOOL_CALL_END``) are sent while
+                the workflow runs, ahead of the final result. These events carry
+                ``data["workflow"]`` (the workflow's name) and ``data["step"]``
+                so a UI can tell them from the final answer. Default False: the
+                result arrives as one block, as before.
         """
         # Workflow agents have no native token-streaming form — their
         # orchestration lives in execute(), which returns a complete
@@ -1217,32 +1442,59 @@ class AgentRunner:
         # the same streaming event contract as a single chunk. Callers keep the
         # streaming interface and get correct output; it just arrives at once.
         if self._is_workflow_agent(agent):
-            response = await self.run(
-                agent,
-                input,
-                session_id=session_id,
-                conversation_id=conversation_id,
-                user_id=user_id,
-                max_turns=max_turns,
-                trace_id=trace_id,
-                metadata=metadata,
-                require_session=require_session,
-            )
-            _run_id = response.run_id or generate_run_id()
+            if stream_steps:
+                response = None
+                stream_run_id = None
+                # aclosing: if this stream is closed early, the inner stream's
+                # cleanup (stopping the workflow task) runs before we return.
+                async with aclosing(
+                    self._stream_workflow_steps(
+                        agent,
+                        input,
+                        session_id=session_id,
+                        conversation_id=conversation_id,
+                        user_id=user_id,
+                        max_turns=max_turns,
+                        trace_id=trace_id,
+                        metadata=metadata,
+                    )
+                ) as steps:
+                    async for item in steps:
+                        if isinstance(item, AgentResponse):
+                            response = item
+                        else:
+                            stream_run_id = stream_run_id or item.run_id
+                            yield item
+                assert response is not None
+                # Keep the run_id the step events already used.
+                _run_id = stream_run_id or response.run_id or generate_run_id()
+            else:
+                response = await self.run(
+                    agent,
+                    input,
+                    session_id=session_id,
+                    conversation_id=conversation_id,
+                    user_id=user_id,
+                    max_turns=max_turns,
+                    trace_id=trace_id,
+                    metadata=metadata,
+                    require_session=require_session,
+                )
+                _run_id = response.run_id or generate_run_id()
+                yield AgentEvent(
+                    type=EventType.RUN_START,
+                    agent_name=agent.name,
+                    run_id=_run_id,
+                    data={"input": input if isinstance(input, str) else "[messages]"},
+                    trace_id=response.trace_id,
+                )
+                yield AgentEvent(
+                    type=EventType.AGENT_START,
+                    agent_name=agent.name,
+                    run_id=_run_id,
+                    trace_id=response.trace_id,
+                )
             _content = response.content or ""
-            yield AgentEvent(
-                type=EventType.RUN_START,
-                agent_name=agent.name,
-                run_id=_run_id,
-                data={"input": input if isinstance(input, str) else "[messages]"},
-                trace_id=response.trace_id,
-            )
-            yield AgentEvent(
-                type=EventType.AGENT_START,
-                agent_name=agent.name,
-                run_id=_run_id,
-                trace_id=response.trace_id,
-            )
             if _content:
                 # Full result as one delta (for token-accumulating UIs) plus a
                 # CONTENT_COMPLETE (for UIs that read only the final text).
@@ -1282,6 +1534,7 @@ class AgentRunner:
                 data={
                     "content": _content,
                     "turn_count": response.turn_count,
+                    "usage": response.usage.to_dict(),
                     **_gateway_routing_data(response),
                 },
                 trace_id=response.trace_id,
@@ -1321,7 +1574,7 @@ class AgentRunner:
                 type=EventType.RUN_END,
                 agent_name=agent.name,
                 run_id=_run_id,
-                data={"content": "", "turn_count": 0},
+                data={"content": "", "turn_count": 0, "usage": agent_types.TokenUsage().to_dict()},
                 trace_id=trace_id,
             )
             return
@@ -1330,23 +1583,37 @@ class AgentRunner:
         assert ctx is not None  # _prepare_run always sets context on success
         run_state = result.run_state
 
-        yield AgentEvent(
-            type=EventType.RUN_START,
-            agent_name=agent.name,
-            run_id=ctx.run_id,
-            data={"input": input if isinstance(input, str) else "[messages]"},
-            trace_id=ctx.trace_id,
-        )
+        # RUN_START goes out before the run's policy and compressor are bound,
+        # so a caller that stops at the first event holds neither. A caller
+        # that aclose()s here still gets its trace closed.
+        try:
+            yield AgentEvent(
+                type=EventType.RUN_START,
+                agent_name=agent.name,
+                run_id=ctx.run_id,
+                data={"input": input if isinstance(input, str) else "[messages]"},
+                trace_id=ctx.trace_id,
+            )
+        except BaseException:
+            self._close_abandoned_trace(ctx, run_state)
+            raise
 
         turn = 0
+        # Summed from the usage each provider reports on a stream's closing chunk,
+        # plus any handoff child's usage. Set before the try so every RUN_END has it.
+        stream_usage = agent_types.TokenUsage()
         # Publish the run's policy context so every llm_client.chat() in this
         # streaming run is gated by the data-label model-routing policy. A fresh
         # Headroom compressor rides the same boundary so CCR retrieve
-        # authorization (issued_hashes) is isolated to this run.
+        # authorization (issued_hashes) is isolated to this run. The agent's
+        # context_management is published the same way (None when it sets none),
+        # so every chat()/chat_stream() compression pass in this run, the
+        # structured-output formatting call included, follows it as in run().
         from continuum.llm.headroom.compressor import enter_run_compressor, exit_run_compressor
         from continuum.security.policy_context import reset_active_policy, set_active_policy
 
         _policy_token = set_active_policy(getattr(agent, "policy_store", None), agent.name, ctx)
+        _ctx_config_token = set_active_context_config(agent_context_config(agent))
         _hr_token = enter_run_compressor()
         try:
             messages = list(run_state.messages) if run_state.messages else []
@@ -1515,15 +1782,22 @@ class AgentRunner:
                     type=EventType.RUN_END,
                     agent_name=agent.name,
                     run_id=ctx.run_id,
-                    data={"content": content, "turn_count": 1, **_gateway_routing_data(response)},
+                    data={
+                        "content": content,
+                        "turn_count": 1,
+                        "usage": response.usage.to_dict(),
+                        **_gateway_routing_data(response),
+                    },
                     trace_id=ctx.trace_id,
                 )
                 return
 
             content = ""
             turn = 0
+            tool_rounds = ToolRoundTracker(agent)
             while turn < ctx.max_turns:
                 turn += 1
+                turn_usage = agent_types.TokenUsage()
                 # Filtered tools set by message_builder via apply_tool_attention.
                 tools = (
                     ctx.metadata.get("_filtered_tools") if ctx.metadata else None
@@ -1567,6 +1841,8 @@ class AgentRunner:
                 ):
                     if chunk.model:
                         last_seen_model = chunk.model
+                    if getattr(chunk, "usage", None):
+                        turn_usage = turn_usage.add(_usage_with_model(chunk, agent.model))
                     if chunk.content:
                         content_parts.append(chunk.content)
                         if "NEED_TOOL:" not in chunk.content and not scanners_active:
@@ -1621,6 +1897,8 @@ class AgentRunner:
                         ):
                             if chunk.model:
                                 last_seen_model = chunk.model
+                            if getattr(chunk, "usage", None):
+                                turn_usage = turn_usage.add(_usage_with_model(chunk, agent.model))
                             if chunk.content:
                                 content_parts.append(chunk.content)
                                 if not scanners_active:
@@ -1659,6 +1937,7 @@ class AgentRunner:
                 # record this turn's LLM decision, BEFORE appending the assistant
                 # message below. Records every turn — including the final no-tool
                 # turn — so a streamed run is inspectable and forkable.
+                stream_usage = stream_usage.add(turn_usage)
                 _agent_stack = run_state.get_agent_stack_snapshot()
                 _snapshot = capture_snapshot(ctx.recorder, llm_messages)
                 llm_step_id = record_llm_turn(
@@ -1667,7 +1946,7 @@ class AgentRunner:
                     turn,
                     content=content,
                     has_tool_calls=bool(tool_calls),
-                    usage=None,
+                    usage=turn_usage,
                     snapshot=_snapshot,
                     agent_stack=_agent_stack,
                     data_labels=ctx.data_labels,
@@ -1809,7 +2088,11 @@ class AgentRunner:
                                     type=EventType.RUN_END,
                                     agent_name=agent.name,
                                     run_id=ctx.run_id,
-                                    data={"content": "", "turn_count": turn},
+                                    data={
+                                        "content": "",
+                                        "turn_count": turn,
+                                        "usage": stream_usage.to_dict(),
+                                    },
                                     trace_id=ctx.trace_id,
                                 )
                                 return
@@ -1839,11 +2122,18 @@ class AgentRunner:
                                     type=EventType.RUN_END,
                                     agent_name=agent.name,
                                     run_id=ctx.run_id,
-                                    data={"content": "", "turn_count": turn},
+                                    data={
+                                        "content": "",
+                                        "turn_count": turn,
+                                        "usage": stream_usage.to_dict(),
+                                    },
                                     trace_id=ctx.trace_id,
                                 )
                                 return
 
+                            if handoff_result.response:
+                                # The child run's usage, as the non-streaming loop adds it.
+                                stream_usage = stream_usage.add(handoff_result.response.usage)
                             handoff_content = (
                                 handoff_result.response.content if handoff_result.response else ""
                             )
@@ -1941,6 +2231,7 @@ class AgentRunner:
                                 }
                             )
 
+                    await tool_rounds.after_round(turn, tool_calls, messages)
                     continue
                 break
 
@@ -1969,11 +2260,11 @@ class AgentRunner:
                         log_content(structured_output_error),
                     )
 
-            # NOTE: no usage= is passed — streamed runs carry an EMPTY TokenUsage
-            # (zero totals, no model_usage). Callers must NOT rely on streamed
-            # responses for billing/metering.
+            # Usage comes from each stream's closing chunk; a provider that does not
+            # report it leaves the totals at zero.
             response = AgentResponse(
                 content=content,
+                usage=stream_usage,
                 structured_output=structured_output,
                 structured_output_error=structured_output_error,
                 run_id=ctx.run_id,
@@ -2018,6 +2309,7 @@ class AgentRunner:
                     if structured_output
                     else None,
                     "structured_output_error": structured_output_error,
+                    "usage": stream_usage.to_dict(),
                     **_gateway_routing_data(response),
                 },
                 trace_id=ctx.trace_id,
@@ -2037,7 +2329,7 @@ class AgentRunner:
                 type=EventType.RUN_END,
                 agent_name=agent.name,
                 run_id=ctx.run_id,
-                data={"content": "", "turn_count": turn},
+                data={"content": "", "turn_count": turn, "usage": stream_usage.to_dict()},
                 trace_id=ctx.trace_id,
             )
 
@@ -2051,11 +2343,13 @@ class AgentRunner:
                 original_error=e,
             ) from e
         finally:
+            self._close_abandoned_trace(ctx, run_state)
             # A cancelled or early-closed stream skips handle_error; drop its
             # entries here (a no-op once they were claimed).
             gateway_routing.claim_run(ctx.run_id)
             exit_run_compressor(_hr_token)
             try:
+                reset_active_context_config(_ctx_config_token)
                 reset_active_policy(_policy_token)
             except ValueError:
                 # Generator finalized in a different context than it started in
