@@ -196,9 +196,39 @@ async for event in runner.run_stream(pipeline, "Analyse fund X", stream_steps=Tr
 Each step also has a `data["step_id"]` (1, 2, 3, ... in start order) on its
 `AGENT_START` / `AGENT_END` and on its tool events, so two steps of the same
 agent running at once (for example in a `ParallelAgent` or `DAGAgent`) can be
-told apart. If the workflow raises, the stream sends `RUN_ERROR` and `RUN_END`
-with the same `run_id`, then raises the error. Closing or cancelling the stream
-early stops the workflow.
+told apart. A step that is cancelled (for example by a `ParallelAgent` or
+`ScatterAgent` timeout) still sends its `AGENT_END`, with `status`
+`"cancelled"`. If the workflow returns while such a step is still unwinding,
+the stream sends that `AGENT_END` itself before the final result. A tool call
+that is cancelled the same way gets a `TOOL_CALL_END` with `success: False`
+and `cancelled: True`, before its step's `AGENT_END`.
+
+A tool's `success` says whether the call returned a result. It is `False` when
+the call raised or the tool was not available to the step. It is `True` when
+an executor returned a result, even if that result reports a failure: the
+executor turns a tool's own error, or a policy or approval denial, into
+content for the model. A call that failed on the agent's executor and then ran
+on the global one also reports `success: True`.
+
+If the workflow raises, the stream sends `RUN_ERROR` and `RUN_END` with the
+same `run_id`, then raises the error.
+
+Closing or cancelling the stream early cancels the workflow task and stops
+reading its events. Work the workflow has already started can still finish:
+for example, a `ParallelAgent` cancels its branches without waiting for them,
+so a branch's in-flight LLM call can complete after the stream has closed. A
+plain `break` out of the `async for` does not close the stream while it is
+still referenced, so the workflow keeps running. Wrap the stream in
+`contextlib.aclosing` to close it when you leave the loop:
+
+```python
+from contextlib import aclosing
+
+async with aclosing(runner.run_stream(pipeline, "Analyse fund X", stream_steps=True)) as events:
+    async for event in events:
+        if event.type == EventType.AGENT_END and event.data.get("step"):
+            break  # aclosing closes the stream here and cancels the workflow task
+```
 
 ### Runner methods
 
