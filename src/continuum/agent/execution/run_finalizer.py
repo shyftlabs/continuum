@@ -9,7 +9,7 @@ from continuum.agent.types import ResponseStatus, RunStatus
 from continuum.agent.utils.validation_utils import apply_output_scanners, last_user_prompt
 from continuum.llm import gateway_routing
 from continuum.logging import get_logger, log_id
-from continuum.observability.metrics import get_metrics_collector
+from continuum.observability.metrics import MetricsCollector, get_metrics_collector
 
 if TYPE_CHECKING:
     from continuum.agent.base import BaseAgent
@@ -51,6 +51,10 @@ class RunFinalizer:
     ) -> None:
         """Complete post-execution tasks."""
         metrics = get_metrics_collector()
+        # The run's trace gets this run's numbers only. The process-wide collector holds
+        # every run in the process (other users, other tenants), so reporting it would
+        # put their totals and costs on this trace.
+        run_metrics = MetricsCollector()
 
         response.run_id = context.run_id
         response.latency_ms = int((time.time() - start_time) * 1000)
@@ -91,21 +95,21 @@ class RunFinalizer:
             )
 
         e2e_latency_ms = (time.time() - start_time) * 1000
-        metrics.record_latency(
-            "agent_run_e2e",
-            e2e_latency_ms,
-            metadata={"agent_name": agent.name, "run_id": context.run_id},
-        )
-
-        if response.usage:
-            metrics.track_tokens(
-                "agent_run",
-                prompt_tokens=response.usage.prompt_tokens or 0,
-                completion_tokens=response.usage.completion_tokens or 0,
-                model=agent.model,
+        for collector in (metrics, run_metrics):
+            collector.record_latency(
+                "agent_run_e2e",
+                e2e_latency_ms,
+                metadata={"agent_name": agent.name, "run_id": context.run_id},
             )
+            if response.usage:
+                collector.track_tokens(
+                    "agent_run",
+                    prompt_tokens=response.usage.prompt_tokens or 0,
+                    completion_tokens=response.usage.completion_tokens or 0,
+                    model=agent.model,
+                )
 
-        await self._lifecycle.report_metrics(context, metrics)
+        await self._lifecycle.report_metrics(context, run_metrics)
         await self._lifecycle.end_trace(agent, context, response, owns_trace=run_state.owns_trace)
 
     async def _finalize_decision_trace(self, context: RunContext, response: AgentResponse) -> None:
@@ -180,12 +184,13 @@ class RunFinalizer:
     ) -> None:
         """Shared error handling for run() and run_stream()."""
         gateway_routing.claim_run(context.run_id)
-        metrics = get_metrics_collector()
-        metrics.track_error(
-            "agent_run",
-            error,
-            metadata={"agent_name": agent.name, "run_id": context.run_id},
-        )
+        run_metrics = MetricsCollector()  # this run's trace gets this run's error only
+        for collector in (get_metrics_collector(), run_metrics):
+            collector.track_error(
+                "agent_run",
+                error,
+                metadata={"agent_name": agent.name, "run_id": context.run_id},
+            )
 
         run_state.status = RunStatus.FAILED
         run_state.metadata["error"] = str(error)
@@ -194,7 +199,7 @@ class RunFinalizer:
         if agent.on_error:
             agent.on_error(agent, error, {"context": context})
 
-        await self._lifecycle.report_metrics(context, metrics)
+        await self._lifecycle.report_metrics(context, run_metrics)
         await self._lifecycle.report_error(
             agent, context, error, run_state, owns_trace=run_state.owns_trace
         )
