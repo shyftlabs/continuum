@@ -247,6 +247,12 @@ summary = get_metrics_summary()
 
 `reset_metrics()` between tests.
 
+The process-wide collector keeps the newest `METRICS_MAX_SAMPLES` samples per list
+(default 10,000) and drops older ones, so a long-running process does not grow. An app
+whose numbers go to a tracing backend such as Langfuse, and that never reads this summary
+or uses an exporter, can set `METRICS_IN_PROCESS=false`: the process-wide collector then
+keeps nothing. Either way, each run's trace gets that run's own metrics only.
+
 ### Custom gauges
 
 `record_metric(name, value)` records an arbitrary numeric sample under `name`

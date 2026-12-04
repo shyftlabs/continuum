@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from collections import deque
 from collections.abc import AsyncGenerator, Generator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
@@ -28,6 +29,8 @@ logger = get_logger(__name__)
 # Global metrics collector instance
 _global_metrics_collector: MetricsCollector | None = None
 _global_lock = threading.Lock()
+# Returned while settings.metrics_in_process is off: it accepts every call and keeps nothing.
+_discarding_collector: MetricsCollector | None = None
 
 
 @dataclass
@@ -140,15 +143,26 @@ class MetricsCollector:
         ```
     """
 
-    def __init__(self):
+    def __init__(self, max_samples: int | None = None):
         """
         Initialize the metrics collector.
+
+        Args:
+            max_samples: Newest samples kept per list (latencies, token usage, errors,
+                each custom metric); older ones are dropped. Defaults to
+                ``settings.metrics_max_samples``. Bounded so the process-wide collector
+                does not grow for as long as the process runs. 0 keeps nothing.
         """
+        if max_samples is None:
+            from continuum.config import settings
+
+            max_samples = settings.metrics_max_samples
+        self._max_samples = max(0, int(max_samples))
         self._client = None
-        self._latencies: list[LatencyMetric] = []
-        self._token_usage: list[TokenUsageMetric] = []
-        self._errors: list[ErrorMetric] = []
-        self._custom_metrics: dict[str, list[float]] = {}
+        self._latencies: deque[LatencyMetric] = deque(maxlen=self._max_samples)
+        self._token_usage: deque[TokenUsageMetric] = deque(maxlen=self._max_samples)
+        self._errors: deque[ErrorMetric] = deque(maxlen=self._max_samples)
+        self._custom_metrics: dict[str, deque[float]] = {}
 
     def reset(self) -> None:
         """Clear all collected metrics."""
@@ -285,7 +299,7 @@ class MetricsCollector:
             value: Metric value
         """
         if name not in self._custom_metrics:
-            self._custom_metrics[name] = []
+            self._custom_metrics[name] = deque(maxlen=self._max_samples)
         self._custom_metrics[name].append(value)
 
     def increment(self, name: str, value: float = 1.0) -> None:
@@ -730,12 +744,19 @@ def get_metrics_collector() -> MetricsCollector:
     Get the global MetricsCollector instance.
 
     Creates a new instance if one doesn't exist.
-    Thread-safe.
+    Thread-safe. While ``settings.metrics_in_process`` is off, returns a collector that
+    keeps nothing.
 
     Returns:
         The global MetricsCollector instance.
     """
-    global _global_metrics_collector
+    global _global_metrics_collector, _discarding_collector
+    from continuum.config import settings
+
+    if not settings.metrics_in_process:
+        if _discarding_collector is None:
+            _discarding_collector = MetricsCollector(max_samples=0)
+        return _discarding_collector
 
     if _global_metrics_collector is None:
         with _global_lock:

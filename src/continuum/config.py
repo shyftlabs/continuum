@@ -188,6 +188,15 @@ class Settings(BaseSettings):
     langfuse_flush_at: int = 15  # Flush when this many events are queued
     langfuse_debug: bool = False  # Enable debug logging for Langfuse
     langfuse_release: str | None = None  # Release/version identifier
+    # METRICS_MAX_SAMPLES: newest samples the in-process metrics collector keeps per list
+    # (latencies, token usage, errors, each custom metric). Older ones are dropped, so a
+    # long-running process does not grow without limit.
+    metrics_max_samples: int = 10_000
+    # METRICS_IN_PROCESS: keep the process-wide metrics (read by get_metrics_summary() and
+    # the metrics exporters). Off: get_metrics_collector() keeps nothing, for apps whose
+    # numbers go to a tracing backend (Langfuse) instead. Each run's own trace metrics are
+    # unaffected.
+    metrics_in_process: bool = True
 
     # -------------------------------------------------------------------------
     # Environment Configuration
