@@ -138,6 +138,8 @@ exclude = ["tests*", "playground*"]
 # Bundle the docker-compose stack + Temporal dynamic config so `continuum up`
 # works from a pip install without cloning the repo.
 "continuum.infra" = ["docker-compose.yml", "temporal/dynamicconfig/*.yaml"]
+# Skills for AI coding sessions, versioned with the package (`continuum skills`).
+"continuum.skills" = ["index.json", "continuum-*/SKILL.md"]
 "*" = []
 
 [tool.ruff]

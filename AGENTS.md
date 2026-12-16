@@ -33,7 +33,7 @@ Distributed as a Python package — `pip install shyftlabs-continuum`
 ```
 continuum/
 ├── AGENTS.md / .cursor/rules/continuum.mdc          # this file
-├── .claude/skills/continuum-*                        # 13 invocable skills
+├── .claude/skills/continuum-*                        # skills (copies of src/continuum/skills; see docs/skills.md)
 ├── README.md                                         # project overview
 ├── pyproject.toml                                    # package metadata
 ├── src/continuum/                                 # framework source
