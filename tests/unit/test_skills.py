@@ -139,3 +139,54 @@ def test_cli_show_and_export(tmp_path, capsys):
     assert capsys.readouterr().out == skills.read("continuum-quickstart")
     assert main(["skills", "export", str(tmp_path), "--name", "continuum-quickstart"]) == 0
     assert (tmp_path / "continuum-quickstart" / "SKILL.md").exists()
+
+
+# ------------------------------------------------------------------ examples
+
+
+def _continuum_imports(text: str) -> list[tuple[str, str]]:
+    """(module, name) for every `from continuum... import ...` in the skill's Python blocks."""
+    import ast
+    import re
+
+    found = []
+    for block in re.findall(r"```python\n(.*?)```", text, flags=re.S):
+        lines = block.splitlines()
+        for i, line in enumerate(lines):
+            if not line.startswith("from continuum"):
+                continue
+            stmt = line
+            k = i
+            while stmt.count("(") > stmt.count(")") and k + 1 < len(lines):
+                k += 1
+                stmt += "\n" + lines[k]
+            node = ast.parse(stmt).body[0]
+            found += [(node.module, alias.name) for alias in node.names]
+    return found
+
+
+def test_every_continuum_import_in_the_skills_exists():
+    """A skill's example must not send a coding agent to a name Continuum does not have."""
+    import importlib
+    import importlib.util
+
+    has_temporal = importlib.util.find_spec("temporalio") is not None
+    missing = []
+    for name in skills.names():
+        for module, attr in _continuum_imports(skills.read(name)):
+            if module.startswith("continuum.temporal") and not has_temporal:
+                continue  # needs the [temporal] extra; the Temporal skill says so
+            try:
+                mod = importlib.import_module(module)
+            except ImportError as exc:
+                missing.append(f"{name}: {module} ({exc})")
+                continue
+            if not hasattr(mod, attr):
+                missing.append(f"{name}: {module}.{attr}")
+    assert not missing, missing
+
+
+def test_the_import_check_finds_names():
+    assert ("continuum.llm.utils", "supports_tools_with_json_mode") in _continuum_imports(
+        skills.read("continuum-llm-providers")
+    )
