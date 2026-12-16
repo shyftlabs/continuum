@@ -99,7 +99,7 @@ Cursor can write Continuum code correctly without prompting:
 - [`../AGENTS.md`](../AGENTS.md) — canonical knowledge pack
 - [`../CLAUDE.md`](../CLAUDE.md) — Claude Code project rules
 - [`../.cursor/rules/continuum.mdc`](../.cursor/rules/continuum.mdc) — Cursor always-on rule
-- [`../.claude/skills/`](../.claude/skills/) — invocable per-topic skills
+- [`skills.md`](skills.md) — per-topic skills, shipped with the package (`continuum skills`)
 
 ---
 

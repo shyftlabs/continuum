@@ -1,0 +1,29 @@
+{
+  "roles": {
+    "architect": "Designs the system and decides which Continuum parts to use",
+    "developer": "Writes the code that uses Continuum",
+    "frontend": "Builds screens that show Continuum runs and their progress",
+    "tester": "Tests agents and workflows built on Continuum",
+    "reviewer": "Reviews changes that use Continuum",
+    "security": "Checks keys, personal data and tool safety",
+    "operations": "Runs, traces and deploys Continuum services"
+  },
+  "skills": {
+    "continuum-quickstart": {"roles": ["developer", "architect"], "kind": "guide"},
+    "continuum-agent": {"roles": ["developer", "architect", "reviewer"], "kind": "guide"},
+    "continuum-workflows": {"roles": ["architect", "developer"], "kind": "guide"},
+    "continuum-temporal": {"roles": ["architect", "developer", "operations"], "kind": "guide"},
+    "continuum-handoffs": {"roles": ["architect", "developer"], "kind": "guide"},
+    "continuum-memory": {"roles": ["architect", "developer", "security"], "kind": "guide"},
+    "continuum-llm-providers": {"roles": ["developer", "operations"], "kind": "guide"},
+    "continuum-tools-mcp": {"roles": ["developer", "security", "reviewer"], "kind": "guide"},
+    "continuum-streaming": {"roles": ["frontend", "developer"], "kind": "guide"},
+    "continuum-observability": {"roles": ["operations", "developer"], "kind": "guide"},
+    "continuum-evaluation": {"roles": ["tester"], "kind": "guide"},
+    "continuum-testing": {"roles": ["tester", "developer", "reviewer"], "kind": "guide"},
+    "continuum-recipes": {"roles": ["developer", "architect"], "kind": "guide"},
+    "continuum-claude-code": {"roles": ["developer"], "kind": "setup"},
+    "continuum-codex": {"roles": ["developer"], "kind": "setup"},
+    "continuum-cursor": {"roles": ["developer"], "kind": "setup"}
+  }
+}

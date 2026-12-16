@@ -174,13 +174,12 @@ parsed: Result = resp.structured_output
 ## Capability checks
 
 ```python
-from continuum.llm.utils import (
-    check_response_format_support, check_json_schema_support,
-    supports_tools_with_json_mode,
-)
+from continuum.llm.config import LLMConfig
+from continuum.llm.providers import get_provider
+from continuum.llm.utils import supports_tools_with_json_mode
 
-check_response_format_support("claude-sonnet-4-20250514")     # False
-supports_tools_with_json_mode("gemini/gemini-2.5-pro")        # False — Gemini can't do both
+supports_tools_with_json_mode("gemini/gemini-2.5-pro")              # False — Gemini can't do both
+get_provider(LLMConfig(model="gpt-4o")).supports_native_schema()   # True — the API enforces the schema
 ```
 
 ---

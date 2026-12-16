@@ -24,6 +24,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import secrets
@@ -566,6 +567,50 @@ def _cmd_mcp_rename(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_skills_list(args: argparse.Namespace) -> int:
+    from continuum import skills
+
+    try:
+        data = skills.catalog(args.role)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    for s in data["skills"]:
+        print(f"{s['name']:<26} {', '.join(s['roles'])}")
+    print(f"\n{len(data['skills'])} skill(s), Continuum {data['continuum_version']}")
+    return 0
+
+
+def _cmd_skills_show(args: argparse.Namespace) -> int:
+    from continuum import skills
+
+    try:
+        print(skills.read(args.name), end="")
+    except KeyError as exc:
+        print(f"error: {exc.args[0]}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def _cmd_skills_export(args: argparse.Namespace) -> int:
+    from continuum import skills
+
+    try:
+        written = skills.export(
+            args.dest, role=args.role, only=args.name or None, overwrite=args.overwrite
+        )
+    except (KeyError, ValueError) as exc:
+        print(f"error: {exc.args[0]}", file=sys.stderr)
+        return 2
+    for path in written:
+        print(f"wrote {path}")
+    print(f"{len(written)} skill(s) written to {args.dest}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="continuum",
@@ -714,7 +759,31 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rename_cmd.set_defaults(func=_cmd_mcp_rename)
 
+    _add_skills_parser(sub)
     return parser
+
+
+def _add_skills_parser(sub: argparse._SubParsersAction) -> None:
+    skills_cmd = sub.add_parser(
+        "skills", help="List, show or copy Continuum's skills for AI coding sessions."
+    )
+    skills_sub = skills_cmd.add_subparsers(dest="skills_command", required=True)
+
+    list_cmd = skills_sub.add_parser("list", help="List the skills, optionally for one role.")
+    list_cmd.add_argument("--role", help="Only skills for this role (e.g. tester).")
+    list_cmd.add_argument("--json", action="store_true", help="Print the catalog as JSON.")
+    list_cmd.set_defaults(func=_cmd_skills_list)
+
+    show_cmd = skills_sub.add_parser("show", help="Print one skill's SKILL.md.")
+    show_cmd.add_argument("name")
+    show_cmd.set_defaults(func=_cmd_skills_show)
+
+    export_cmd = skills_sub.add_parser("export", help="Copy skills to DEST/<name>/SKILL.md.")
+    export_cmd.add_argument("dest", help="Folder to copy into, e.g. .claude/skills")
+    export_cmd.add_argument("--role", help="Only skills for this role.")
+    export_cmd.add_argument("--name", action="append", help="Only this skill (repeatable).")
+    export_cmd.add_argument("--overwrite", action="store_true", help="Replace files that differ.")
+    export_cmd.set_defaults(func=_cmd_skills_export)
 
 
 def main(argv: list[str] | None = None) -> int:
